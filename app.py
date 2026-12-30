@@ -712,6 +712,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                              len(send_prompt),
                              thread_path or "无（新开）", attempt)
                 captured: dict = {}
+                media_items: list[dict] = []
                 yielded = False
                 chunks: list[str] = []
                 try:
@@ -731,6 +732,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         reference_images=reference_images,
                         thread_path=thread_path, force_new_thread=force_new,
                         on_thread=lambda path: captured.__setitem__("path", path),
+                        on_media=media_items.extend,
                     ):
                         yielded = True
                         yielded_any = True
@@ -738,6 +740,13 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         q.put(("data", chunk))
                         if stop_event.is_set():
                             return
+                    if media_items and not stop_event.is_set():
+                        media_md = _format_chat_media_markdown(media_items)
+                        if media_md:
+                            yielded = True
+                            yielded_any = True
+                            chunks.append(media_md)
+                            q.put(("data", media_md))
                     if session_key:
                         captured_path = captured.get("path")
                         log.info("【会话文本】session=%s 捕获thread_path=%s",
@@ -1464,6 +1473,22 @@ def media_url(name: str) -> str:
     """
     base = _public_base()
     return f"{base}/v1/media/{name}" if base else f"/v1/media/{name}"
+
+
+def _format_chat_media_markdown(items: list[dict]) -> str:
+    """把对话回复中捕获的候选图格式化为 Markdown 图片列表。"""
+    lines: list[str] = []
+    total = len(items)
+    for idx, item in enumerate(items, 1):
+        name = item.get("filename") if isinstance(item, dict) else None
+        if not name:
+            continue
+        raw_alt = " ".join(str(item.get("alt") or "").split())
+        alt = raw_alt.replace("[", "").replace("]", "")
+        if not alt or len(alt) > 40:
+            alt = f"选项 {idx}" if total > 1 else "图片"
+        lines.append(f"![{alt}]({media_url(name)})")
+    return ("\n\n" + "\n".join(lines)) if lines else ""
 
 
 # ------------------------- cookie 解析 -------------------------

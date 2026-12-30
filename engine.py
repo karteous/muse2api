@@ -2686,6 +2686,243 @@ class MuseEngine:
         "allTotal:all.length,userCnt:userBs.length,"
         "afterLastUser:after,txt:txt,stop:stop});})()"
     )
+    _CHAT_IMAGE_SRCS_JS = (
+        "(function(){"
+        "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
+        "var seen=new Set();var out=[];"
+        "scope.querySelectorAll('img').forEach(function(img){"
+        "var s=img.currentSrc||img.src||'';"
+        "if(s&&!seen.has(s)){seen.add(s);out.push(s);}});"
+        "return JSON.stringify(out);})()"
+    )
+    _CHAT_IMAGES_JS = (
+        "(function(baseArr){"
+        "var base=new Set(baseArr||[]);"
+        "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
+        "var userBs=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'))"
+        ".filter(function(b){return /chat-user-bubble/.test(b.className||'');});"
+        "if(!userBs.length){"
+        "userBs=[].slice.call(document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'))"
+        ".filter(function(b){return /chat-user-bubble/.test(b.className||'');});}"
+        "var lastUser=userBs.length?userBs[userBs.length-1]:null;"
+        "var ready=[];var loading=0;var seen=new Set();"
+        "function check(img){"
+        "if(!img||img.closest('form,header,nav,aside,[class*=\"chat-user-bubble\"],[data-testid*=\"presentation-file\"]'))return;"
+        "if(lastUser&&!(lastUser.compareDocumentPosition(img)&4))return;"
+        "var src=img.currentSrc||img.src||'';"
+        "if(!src||base.has(src)||seen.has(src))return;"
+        "var lower=src.toLowerCase();"
+        "if(lower.indexOf('data:image/svg')===0||lower.indexOf('/emoji')!==-1)return;"
+        "var w=img.naturalWidth||0;var h=img.naturalHeight||0;"
+        "if(!img.complete||(w===0&&h===0)){loading++;return;}"
+        "if(w<120||h<120)return;"
+        "seen.add(src);"
+        "ready.push({src:src,w:w,h:h,alt:(img.getAttribute('alt')||'').trim()});}"
+        "scope.querySelectorAll('img').forEach(check);"
+        "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"] img').forEach(check);"
+        "return JSON.stringify({ready:ready,loading:loading});})(%s)"
+    )
+    _CHAT_MEDIA_DEBUG_JS = (
+        "(function(baseArr){"
+        "var base=new Set(baseArr||[]);"
+        "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
+        "var allBubbles=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'));"
+        "if(!allBubbles.length)allBubbles=[].slice.call(document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'));"
+        "var userBs=allBubbles.filter(function(b){return /chat-user-bubble/.test(b.className||'');});"
+        "var agentBs=allBubbles.filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "var lastUser=userBs.length?userBs[userBs.length-1]:null;"
+        "function shortSrc(s){if(!s)return '';var q=s.indexOf('?');return (q>0?s.slice(0,q)+'?...':s).slice(0,120);}"
+        "function srcType(s){if(!s)return 'none';if(s.indexOf('blob:')===0)return 'blob';if(s.indexOf('data:')===0)return 'data';if(/^https?:/.test(s))return 'http';return 'other';}"
+        "function afterUser(el){return lastUser?!!(lastUser.compareDocumentPosition(el)&4):null;}"
+        "function cls(el){return String((el&&el.className)||'').slice(0,120);}"
+        "function testid(el){var p=el&&el.closest('[data-testid]');return p?p.getAttribute('data-testid'):'';}"
+        "var imgs=[].slice.call(scope.querySelectorAll('img')).slice(-40).map(function(img){"
+        "var s=img.currentSrc||img.src||'';var r=img.getBoundingClientRect();"
+        "var why=[];"
+        "if(img.closest('form,header,nav,aside,[class*=\"chat-user-bubble\"],[data-testid*=\"presentation-file\"]'))why.push('user_or_chrome');"
+        "var aft=afterUser(img);if(lastUser&&!aft)why.push('before_last_user');"
+        "if(base.has(s))why.push('in_baseline');"
+        "var lo=s.toLowerCase();if(lo.indexOf('data:image/svg')===0||lo.indexOf('/emoji')!==-1)why.push('svg_or_emoji');"
+        "if(!img.complete||((img.naturalWidth||0)===0&&(img.naturalHeight||0)===0))why.push('loading');"
+        "else if((img.naturalWidth||0)<120||(img.naturalHeight||0)<120)why.push('too_small');"
+        "return {type:srcType(s),src:shortSrc(s),complete:!!img.complete,"
+        "nw:img.naturalWidth||0,nh:img.naturalHeight||0,"
+        "rw:Math.round(r.width),rh:Math.round(r.height),"
+        "alt:(img.getAttribute('alt')||'').slice(0,60),"
+        "afterLastUser:aft,excluded:why,tid:testid(img),"
+        "parentCls:cls(img.parentElement)};});"
+        "var bgs=[];"
+        "scope.querySelectorAll('*').forEach(function(el){"
+        "if(bgs.length>=20)return;"
+        "var bi=getComputedStyle(el).backgroundImage||'';"
+        "if(!bi||bi==='none'||bi.indexOf('url(')===-1)return;"
+        "var r=el.getBoundingClientRect();if(r.width<60||r.height<60)return;"
+        "bgs.push({tag:el.tagName,bg:shortSrc(bi),rw:Math.round(r.width),rh:Math.round(r.height),"
+        "afterLastUser:afterUser(el),cls:cls(el),tid:testid(el)});});"
+        "var canvases=[].slice.call(scope.querySelectorAll('canvas')).slice(-10).map(function(c){"
+        "var r=c.getBoundingClientRect();return {w:c.width,h:c.height,rw:Math.round(r.width),rh:Math.round(r.height),afterLastUser:afterUser(c),tid:testid(c)};});"
+        "var videos=[].slice.call(scope.querySelectorAll('video')).slice(-10).map(function(v){"
+        "var r=v.getBoundingClientRect();return {src:shortSrc(v.currentSrc||v.src||''),rw:Math.round(r.width),rh:Math.round(r.height),afterLastUser:afterUser(v),tid:testid(v)};});"
+        "var iframes=[].slice.call(scope.querySelectorAll('iframe')).slice(-5).map(function(f){"
+        "var r=f.getBoundingClientRect();return {src:shortSrc(f.getAttribute('src')||''),rw:Math.round(r.width),rh:Math.round(r.height),afterLastUser:afterUser(f),tid:testid(f)};});"
+        "var bigSvgs=[].slice.call(scope.querySelectorAll('svg')).filter(function(s){"
+        "var r=s.getBoundingClientRect();return r.width>=80&&r.height>=80&&(!lastUser||afterUser(s));}).length;"
+        "var shadowHosts=0;document.querySelectorAll('*').forEach(function(e){if(e.shadowRoot)shadowHosts++;});"
+        "var afterHtml='';"
+        "if(lastUser){var row=lastUser.parentElement;var parts=[];var cur=row?row.nextElementSibling:null;"
+        "var guard=0;while(cur&&guard<6){parts.push((cur.outerHTML||'').slice(0,2500));cur=cur.nextElementSibling;guard++;}"
+        "afterHtml=parts.join('\\n---NEXT---\\n').slice(0,8000);}"
+        "var attTids=[].slice.call(document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]')).slice(-10)"
+        ".map(function(a){return {tid:a.getAttribute('data-testid'),afterLastUser:afterUser(a),imgs:a.querySelectorAll('img').length,html:(a.outerHTML||'').slice(0,500)};});"
+        "return JSON.stringify({path:location.pathname,scopeTag:scope.tagName,scopeCls:cls(scope),"
+        "userCnt:userBs.length,agentCnt:agentBs.length,hasLastUser:!!lastUser,"
+        "baselineCount:base.size,imgs:imgs,bgs:bgs,canvases:canvases,videos:videos,"
+        "iframes:iframes,bigSvgs:bigSvgs,shadowHosts:shadowHosts,"
+        "attTids:attTids,afterUserHtml:afterHtml});})(%s)"
+    )
+
+    def _debug_dump_chat_media(self, baseline_sources: set[str] | None = None,
+                               saved_count: int = 0, reason: str = ""):
+        """记录对话回复收尾时的 DOM 媒体快照，便于排查卡片/选项格式。
+
+        设置环境变量 MUSE2API_DEBUG_CHAT_MEDIA=0 可关闭。
+        """
+        if os.getenv("MUSE2API_DEBUG_CHAT_MEDIA", "1").strip() == "0":
+            return
+        try:
+            js = self._CHAT_MEDIA_DEBUG_JS % json.dumps(sorted(baseline_sources or ()))
+            raw = self.page.js(js)
+            if not raw:
+                return
+            info = json.loads(raw) if isinstance(raw, str) else raw
+            info["saved_count"] = saved_count
+            info["reason"] = reason
+            os.makedirs(self.cfg.data_dir, exist_ok=True)
+            dst = os.path.join(self.cfg.data_dir, "debug-chat-media.json")
+            with open(dst, "w", encoding="utf-8") as f:
+                json.dump(info, f, ensure_ascii=False, indent=2)
+            imgs = info.get("imgs") or []
+            after_imgs = [x for x in imgs if x.get("afterLastUser")]
+            log.info(
+                "【对话取图调试】reason=%s saved=%d imgs=%d afterUserImgs=%d "
+                "bgs=%d canvases=%d videos=%d iframes=%d bigSvgs=%d shadowHosts=%d "
+                "atts=%d dump=%s",
+                reason, saved_count, len(imgs), len(after_imgs),
+                len(info.get("bgs") or []), len(info.get("canvases") or []),
+                len(info.get("videos") or []), len(info.get("iframes") or []),
+                int(info.get("bigSvgs") or 0), int(info.get("shadowHosts") or 0),
+                len(info.get("attTids") or []), dst,
+            )
+            if after_imgs:
+                log.info("【对话取图调试】afterUserImgs详情=%s",
+                         json.dumps(after_imgs[:10], ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【对话取图调试】快照失败: %s", exc)
+
+    def _chat_image_sources(self) -> set[str]:
+        """采样发送前聊天区域已有的图片 src，避免把历史/UI 图误当本轮新图。"""
+        try:
+            raw = self.page.js(self._CHAT_IMAGE_SRCS_JS)
+            items = json.loads(raw) if raw else []
+            return {s for s in items if isinstance(s, str) and s}
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def _scan_chat_images(self, baseline_sources: set[str] | None = None) -> dict:
+        """扫描最后一个用户气泡之后新出现且尺寸足够的图片。"""
+        try:
+            js = self._CHAT_IMAGES_JS % json.dumps(sorted(baseline_sources or ()))
+            raw = self.page.js(js)
+            if raw:
+                d = json.loads(raw)
+                return {
+                    "ready": d.get("ready") if isinstance(d.get("ready"), list) else [],
+                    "loading": int(d.get("loading") or 0),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ready": [], "loading": 0}
+
+    def _collect_chat_images(self, baseline_sources: set[str] | None = None,
+                             upload_hashes: set[str] | None = None,
+                             wait_s: float = 5.0,
+                             _now=None, _sleep=None) -> list[dict]:
+        """收尾前收集聊天回复中新增的候选图/附件图并落盘到 media_dir。
+
+        普通纯文本对话没有新图时首轮扫描即返回空列表，零额外等待。
+        """
+        now = _now or time.monotonic
+        sleep = _sleep or time.sleep
+        base = set(baseline_sources or ())
+        skip_hashes = set(upload_hashes or ())
+
+        scan = self._scan_chat_images(base)
+        ready = scan["ready"]
+        loading = scan["loading"]
+        if not ready and loading <= 0:
+            self._debug_dump_chat_media(base, saved_count=0, reason="no-new-img")
+            return []
+
+        deadline = now() + wait_s
+        last_cnt, stable = len(ready), 0
+        while now() < deadline and (loading > 0 or stable < 2):
+            sleep(0.25)
+            scan = self._scan_chat_images(base)
+            ready, loading = scan["ready"], scan["loading"]
+            if len(ready) == last_cnt and loading <= 0:
+                stable += 1
+            else:
+                last_cnt, stable = len(ready), 0
+
+        if not ready:
+            self._debug_dump_chat_media(base, saved_count=0, reason="loading-timeout")
+            return []
+
+        os.makedirs(self.cfg.media_dir, exist_ok=True)
+        saved: list[dict] = []
+        seen_hashes: set[str] = set()
+        for item in ready:
+            src = item.get("src") or ""
+            if not src:
+                continue
+            try:
+                data, mime, url = self.extract_bytes(src, expect="image", retries=2)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("【对话取图】跳过单张提取失败 src=%s err=%s", src[:80], exc)
+                continue
+            if not data:
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if digest in skip_hashes or digest in seen_hashes:
+                continue
+            ext = self._pick_ext(mime, url, "image")
+            if ext in (".mp4", ".webm", ".mov"):
+                continue
+            seen_hashes.add(digest)
+            name = f"{uuid.uuid4().hex}{ext}"
+            dst = os.path.join(self.cfg.media_dir, name)
+            with open(dst, "wb") as f:
+                f.write(data)
+            saved.append({
+                "path": dst,
+                "filename": name,
+                "size": len(data),
+                "ext": ext,
+                "mime": mime,
+                "kind": "image",
+                "_sha256": digest,
+                "via": "chat-image",
+                "w": int(item.get("w") or 0),
+                "h": int(item.get("h") or 0),
+                "alt": (item.get("alt") or "").strip(),
+            })
+        if saved:
+            log.info("【对话取图】提取并落盘 %d 张新图片", len(saved))
+        self._debug_dump_chat_media(
+            base, saved_count=len(saved),
+            reason="saved" if saved else "extract-empty",
+        )
+        return saved
 
     def _agent_text(self) -> str:
         """最后一个助手气泡的文本（取不到就返回空串）。"""
@@ -2793,11 +3030,13 @@ class MuseEngine:
                     timeout: int | None = None, account_id: str | None = None,
                     stop_event=None, reference_images: list[str] | None = None,
                     thread_path: str | None = None, force_new_thread: bool = False,
-                    on_thread=None):
+                    on_thread=None, on_media=None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
         回复结束/中断后清理临时文件；纯文本调用保持原路径、零额外开销。
+        on_media 非空时，在文本回复收尾前顺带提取本轮新出现的图片（如虚拟形象
+        四宫格候选卡片）并落盘到 media_dir，随后回调 on_media(items)。
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
@@ -2807,8 +3046,12 @@ class MuseEngine:
         upload = self._attach_images(refs) if refs else None
         yielded_any = False
         try:
+            turn_kwargs = {"reuse_thread": bool(reused)}
+            if on_media is not None:
+                turn_kwargs["on_media"] = on_media
+                turn_kwargs["upload_hashes"] = (upload or {}).get("hashes") or set()
             for chunk in self._chat_stream_turn(
-                    prompt, timeout, stop_event, reuse_thread=bool(reused)):
+                    prompt, timeout, stop_event, **turn_kwargs):
                 yielded_any = True
                 yield chunk
         finally:
@@ -2826,6 +3069,7 @@ class MuseEngine:
 
     def _chat_stream_turn(self, prompt: str, timeout: int, stop_event,
                           reuse_thread: bool = False,
+                          on_media=None, upload_hashes: set[str] | None = None,
                           _now=None, _sleep=None):
         # _now/_sleep 供测试注入假时钟（首字等待逻辑不真等几十秒）。
         now = _now or time.time
@@ -2834,6 +3078,7 @@ class MuseEngine:
         base_agent, base_text = base["cnt"], base["txt"]
         base_user = base["user_cnt"]
         baseline_wait_s = float(base.get("baseline_wait_s") or 0.0)
+        base_img_sources = self._chat_image_sources() if on_media is not None else set()
         self._send(prompt)
 
         t_sent = now()
@@ -2996,10 +3241,26 @@ class MuseEngine:
                 stable += 1
                 # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
                 if not has_stop and stable >= 10:
+                    if on_media is not None:
+                        try:
+                            media = self._collect_chat_images(
+                                base_img_sources, upload_hashes=upload_hashes)
+                            if media:
+                                on_media(media)
+                        except Exception:
+                            log.exception("【对话取图】收集失败（已忽略，不影响文本回复）")
                     _log_done("完成")
                     return
                 # Stop 按钮仍在时助手可能处于后台检索/多阶段思考，允许等待至 stable >= 1500（约 90s，总时长仍受 deadline 约束）(#85)
                 if has_stop and stable >= 1500:
+                    if on_media is not None:
+                        try:
+                            media = self._collect_chat_images(
+                                base_img_sources, upload_hashes=upload_hashes)
+                            if media:
+                                on_media(media)
+                        except Exception:
+                            log.exception("【对话取图】收集失败（已忽略，不影响文本回复）")
                     _log_done("stop长稳完成")
                     return
 
