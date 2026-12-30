@@ -106,6 +106,110 @@ def incremental_messages(state: dict | None, messages: list[dict]):
     return list(messages[len(stored):]), True
 
 
+# ------------------------- 增量对齐（复用 thread 时算 delta） -------------------------
+# Toonflow 每轮重发全量历史，且 system 提示词含画布/时间/技能状态等动态
+# 内容，前缀比对几乎每轮都对不上。旧逻辑据此判定「历史变更」每轮新开
+# thread（同账号一堆旁聊）。复用已有 thread 时改用后缀锚点对齐：
+# 历史对不上也只发锚点之后的新消息，绝不因此新开对话。
+
+_SYSTEM_ROLES = ("system", "developer")
+SYSTEM_UPDATE_MARKER = "【宿主上下文更新】"
+_ANCHOR_SEARCH_TAIL = 12        # 只在 stored 尾部这么多条里找锚点
+_ANCHOR_MAX_DELTA_MSGS = 32     # 锚点 delta 超过此条数视为对齐不可靠
+_ANCHOR_MAX_DELTA_CHARS = 60000
+
+
+def _is_system(msg: dict) -> bool:
+    return (msg.get("role") or "") in _SYSTEM_ROLES
+
+
+def _truncate_system(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = text[: limit * 2 // 3].rstrip()
+    tail = text[-(limit // 3):].lstrip()
+    omitted = len(text) - len(head) - len(tail)
+    return f"{head}\n\n……（设定中间约 {omitted} 字已省略）……\n\n{tail}"
+
+
+def _system_update_entry(system_texts: list[str], limit: int) -> dict:
+    body = _truncate_system("\n\n".join(system_texts), limit)
+    return {"role": "system",
+            "content": f"{SYSTEM_UPDATE_MARKER}以下为宿主最新设定"
+                       f"（与此前冲突时以此为准）：\n{body}"}
+
+
+def _fallback_delta(incoming_ns: list[dict]) -> list[dict]:
+    """找不到锚点：只发最后一条 user/tool 消息，不重发全量历史。"""
+    for idx in range(len(incoming_ns) - 1, -1, -1):
+        if (incoming_ns[idx].get("role") or "") in ("user", "tool"):
+            return [incoming_ns[idx]]
+    return list(incoming_ns[-1:]) if incoming_ns else []
+
+
+def aligned_delta(state: dict | None, messages: list[dict],
+                  system_limit: int = 4000):
+    """复用已有 thread 时计算本轮要发送的增量，返回 (delta, mode)。
+
+    mode 取值：initial（无已存历史，发全部）/ prefix（非 system 部分
+    前缀对齐）/ anchor（后缀锚点对齐）/ fallback（找不到锚点，只发
+    最后一条 user/tool）/ system_only（只有 system 变了）/ empty；
+    system 同时变化时 mode 带 +system 后缀，delta 首条是截断后的
+    【宿主上下文更新】。system 变化单独处理，永不因此新开 thread。
+    """
+    stored = list((state or {}).get("chat_history") or [])
+    incoming = list(messages or [])
+    stored_sys = [str(m.get("content") or "") for m in stored if _is_system(m)]
+    incoming_sys = [str(m.get("content") or "") for m in incoming if _is_system(m)]
+    stored_ns = [m for m in stored if not _is_system(m)]
+    incoming_ns = [m for m in incoming if not _is_system(m)]
+    system_changed = bool(incoming_sys) and (
+        _norm_text("\n\n".join(stored_sys)) != _norm_text("\n\n".join(incoming_sys)))
+
+    if not stored:
+        return list(incoming), "initial"
+    if not incoming_ns:
+        if system_changed:
+            return [_system_update_entry(incoming_sys, system_limit)], "system_only"
+        return [], "empty"
+
+    delta: list[dict] | None = None
+    mode = ""
+    # 1) 非 system 前缀对齐（system 动态变化不影响判定）
+    if len(incoming_ns) >= len(stored_ns) and all(
+            _message_matches(old, new)
+            for old, new in zip(stored_ns, incoming_ns)):
+        delta = list(incoming_ns[len(stored_ns):])
+        mode = "prefix"
+    else:
+        # 2) 后缀锚点：从 stored 尾部往前找，取其在 incoming 中最后出现位置
+        floor = max(0, len(stored_ns) - _ANCHOR_SEARCH_TAIL)
+        for si in range(len(stored_ns) - 1, floor - 1, -1):
+            anchor_at = None
+            for j in range(len(incoming_ns) - 1, -1, -1):
+                if _message_matches(stored_ns[si], incoming_ns[j]):
+                    anchor_at = j
+                    break
+            if anchor_at is None:
+                continue
+            candidate = list(incoming_ns[anchor_at + 1:])
+            chars = sum(len(str(m.get("content") or "")) for m in candidate)
+            if (len(candidate) <= _ANCHOR_MAX_DELTA_MSGS
+                    and chars <= _ANCHOR_MAX_DELTA_CHARS):
+                delta, mode = candidate, "anchor"
+            break  # 锚点找到了但 delta 过大也走 fallback，不再往前找旧锚点
+        if delta is None:
+            # 3) 完全对不上：只发最后一条 user/tool
+            delta, mode = _fallback_delta(incoming_ns), "fallback"
+
+    if system_changed:
+        update = _system_update_entry(incoming_sys, system_limit)
+        if not delta:
+            return [update], "system_only"
+        return [update] + delta, mode + "+system"
+    return delta, mode
+
+
 def _format_entry(entry: dict) -> str:
     role = entry.get("role") or "user"
     kind = entry.get("kind") or "chat"
@@ -245,10 +349,18 @@ class SessionStore:
         if len(state["transcript"]) > 300:
             state["transcript"] = state["transcript"][-300:]
 
-    def _finish_locked(self, state: dict, account_id, thread_path, new_thread: bool):
+    def _finish_locked(self, state: dict, account_id, thread_path, new_thread: bool,
+                       keep_thread: bool = False):
         if account_id:
             state["account_id"] = account_id
-        state["thread_path"] = valid_thread_path(thread_path)
+        captured = valid_thread_path(thread_path)
+        if captured:
+            state["thread_path"] = captured
+        elif not keep_thread:
+            # 新开 thread 但没捕获到路径：旧路径已不代表当前对话，清掉，
+            # 下一轮走交接包新开。复用 thread 时捕获失败则保留原路径，
+            # 否则每轮都因 thread_path 丢失而新开旁聊。
+            state["thread_path"] = None
         state["turns"] = int(state.get("turns") or 0) + 1
         if new_thread:
             state["thread_turns"] = 1
@@ -261,15 +373,30 @@ class SessionStore:
 
     def record_chat(self, key: str, messages: list[dict], assistant_text: str,
                     account_id, thread_path, new_thread: bool = False,
-                    migrated: bool = False):
-        """记录一轮文本对话：transcript 只追加增量，chat_history 存全量。"""
+                    migrated: bool = False, sent_entries: list[dict] | None = None):
+        """记录一轮文本对话：transcript 只追加增量，chat_history 存全量。
+
+        sent_entries 给定时 transcript 只追加实际发送的增量条目
+        （anchor/fallback 对齐结果），避免历史对不上时把全量 messages
+        重复塞进 transcript 让交接包膨胀；不给时保持原前缀增量语义。
+        chat_history 始终更新为全量最新，保证下一轮锚点可用。
+        合成的【宿主上下文更新】不进 transcript（全量 system 已在
+        chat_history 里），免得每轮动态 system 把交接包撑爆。
+        """
         with self._lock:
             state = self._ensure_locked(key)
-            delta, is_prefix = incremental_messages(state, messages)
+            if sent_entries is not None:
+                to_append = list(sent_entries)
+            else:
+                delta, is_prefix = incremental_messages(state, messages)
+                to_append = delta if is_prefix else messages
             entries = []
-            for msg in (delta if is_prefix else messages):
+            for msg in to_append:
+                content = str(msg.get("content") or "")
+                if content.startswith(SYSTEM_UPDATE_MARKER):
+                    continue
                 entries.append({"role": msg.get("role") or "user", "kind": "chat",
-                                "content": str(msg.get("content") or "")})
+                                "content": content})
             if assistant_text:
                 entries.append({"role": "assistant", "kind": "chat",
                                 "content": assistant_text})
@@ -280,7 +407,8 @@ class SessionStore:
             state["chat_history"] = history[-200:]
             if migrated:
                 state["migrations"] = int(state.get("migrations") or 0) + 1
-            self._finish_locked(state, account_id, thread_path, new_thread)
+            self._finish_locked(state, account_id, thread_path, new_thread,
+                                keep_thread=not new_thread)
             return copy.deepcopy(state)
 
     def record_media(self, key: str, kind: str, prompt: str, result: dict | None,
@@ -301,7 +429,8 @@ class SessionStore:
             self._append_locked(state, entries)
             if migrated:
                 state["migrations"] = int(state.get("migrations") or 0) + 1
-            self._finish_locked(state, account_id, thread_path, new_thread)
+            self._finish_locked(state, account_id, thread_path, new_thread,
+                                keep_thread=not new_thread)
             return copy.deepcopy(state)
 
     def apply_migration(self, key: str, new_account_id, new_thread_path):

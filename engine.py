@@ -1161,9 +1161,29 @@ class MuseEngine:
             return None
         return path
 
+    def _capture_thread_path(self, wait: float = 3.0) -> str | None:
+        """捕获当前 thread 路径；地址栏还没更新时短暂轮询等待。
+
+        发送后 SPA 路由更新可能慢于回复采样，捕获太早拿到 None 会让
+        下一轮误判无 thread_path 而新开旁聊。wait<=0 时只采一次。
+        仍为 None 时记日志（调用方决定保留旧路径还是交接包新开）。
+        """
+        path = self.current_thread_path()
+        if path or wait <= 0:
+            return path
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(0.1)
+            path = self.current_thread_path()
+            if path:
+                return path
+        log.warning("thread_path 捕获失败：等待 %.1fs 后地址栏仍无 thread 路径", wait)
+        return None
+
     def _open_thread(self, thread_path: str) -> bool:
         """导航回已有 thread 并确认输入框就绪；失败返回 False 由调用方开新对话。"""
         if not self.page:
+            log.warning("打开已有thread失败（无页面）目标=%s", thread_path)
             return False
         try:
             if self.current_thread_path() == thread_path and self.page.js(
@@ -1184,9 +1204,15 @@ class MuseEngine:
                     ready = False
                 if ready and self.current_thread_path() == thread_path:
                     self._wait_ws_ready(self.page, timeout=12.0)
-                    return self.current_thread_path() == thread_path
+                    if self.current_thread_path() == thread_path:
+                        return True
+                    break
+            log.warning("打开已有thread失败 目标=%s 当前=%s",
+                        thread_path, self.current_thread_path() or "无")
             return False
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            log.warning("打开已有thread异常 目标=%s 当前=%s: %s",
+                        thread_path, self.current_thread_path() or "无", exc)
             return False
 
     def reset_thread(self, for_chat: bool = False, thread_path: str | None = None,
@@ -1199,7 +1225,10 @@ class MuseEngine:
             return False
         if thread_path and not force_new:
             if self._open_thread(thread_path):
+                log.info("复用已有thread %s", thread_path)
                 return True
+            log.warning("复用thread打开失败，转force_new新开 目标=%s 当前=%s",
+                        thread_path, self.current_thread_path() or "无")
             force_new = True
         try:
             needs_nav = self.page.js("""(function(forChat, forceNew){
@@ -2602,12 +2631,19 @@ class MuseEngine:
                           force_new=force_new_thread)
         refs = list(reference_images or [])
         upload = self._attach_images(refs) if refs else None
+        yielded_any = False
         try:
-            yield from self._chat_stream_turn(prompt, timeout, stop_event)
+            for chunk in self._chat_stream_turn(prompt, timeout, stop_event):
+                yielded_any = True
+                yield chunk
         finally:
             if on_thread:
                 try:
-                    on_thread(self.current_thread_path())
+                    # 已有回复发出才等地址栏更新（上限约 3 秒）；没发出去
+                    # 的失败路径不拖慢报错，客户端已断开也不等。
+                    wait = 3.0 if (yielded_any and not (
+                        stop_event is not None and stop_event.is_set())) else 0.0
+                    on_thread(self._capture_thread_path(wait=wait))
                 except Exception:
                     pass
             if upload:
@@ -3197,7 +3233,11 @@ class MuseEngine:
                 (upload or {}).get("hashes") or set(), exclude_hashes=exclude)
             return result
         finally:
-            captured_path = self.current_thread_path()
+            # 成功后地址栏可能还没更新，短暂等待捕获；失败不拖慢报错。
+            captured_path = self._capture_thread_path(wait=3.0 if result else 0.0)
+            if not captured_path:
+                log.warning("媒体生成后未捕获thread_path 复用目标=%s",
+                            reuse_path or "无")
             if result and result.get("_sha256"):
                 store_path = captured_path or reuse_path
                 if store_path:

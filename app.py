@@ -67,8 +67,8 @@ from store import (
     min_expiry,
     needs_one_tap_renewal,
 )
-from affinity import (SessionStore, build_handoff, build_tools_prompt,
-                      describe_params as _describe_params, incremental_messages,
+from affinity import (SessionStore, aligned_delta, build_handoff, build_tools_prompt,
+                      describe_params as _describe_params,
                       decide_stream_error, latest_media_result,
                       parse_tool_calls, prompts_differ,
                       resolve_session_key, tool_marker_present, tool_names)
@@ -310,9 +310,14 @@ def _normalized_chat_messages(messages) -> list[dict]:
     return out
 
 
-def _delta_prompt(delta: list[dict], full_prompt: str) -> str:
+def _delta_prompt(delta: list[dict], full_prompt: str,
+                  messages: list[dict] | None = None) -> str:
     if not delta:
-        # 历史与已存完全一致（重试）：重发最后一条用户消息
+        # 历史与已存完全一致（重试）：只重发最后一条 user/tool，
+        # 绝不把全量历史再塞进复用的 thread。
+        for msg in reversed(messages or []):
+            if (msg.get("role") or "") in ("user", "tool") and msg.get("content"):
+                return str(msg["content"])
         return full_prompt
     msgs = [ChatMessage(role=d["role"], content=d["content"]) for d in delta]
     return build_chat_prompt(msgs) or full_prompt
@@ -626,27 +631,41 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 force_new = False
                 new_thread = False
                 send_prompt = prompt
+                sent_entries: list[dict] = []
                 if session_key:
+                    # 有 thread_path 且非迁移/轮换时绝不因历史对不上新开：
+                    # Toonflow 每轮重发历史且 system 含动态内容，前缀几乎
+                    # 必对不上，旧逻辑据此每轮新开旁聊。改用锚点对齐算
+                    # 增量（aligned_delta），system 变化附上下文更新。
+                    delta, delta_mode = aligned_delta(state, session_messages or [])
+                    sent_entries = delta
                     if migrated or rotation or (state and state.get("transcript")
                                                 and not state.get("thread_path")):
-                        delta, is_prefix = incremental_messages(state, session_messages or [])
-                        current = _delta_prompt(delta, prompt) if is_prefix else prompt
+                        reason = ("迁移" if migrated else
+                                  "轮换" if rotation else "无thread_path")
+                        current = _delta_prompt(delta, prompt, session_messages)
                         send_prompt = build_handoff(
                             state, current,
                             reason="额度迁移" if migrated else "对话轮换")
                         force_new = new_thread = True
                     elif state and state.get("thread_path"):
+                        reason = "复用thread"
                         thread_path = state["thread_path"]
-                        delta, is_prefix = incremental_messages(state, session_messages or [])
-                        send_prompt = _delta_prompt(delta, prompt) if is_prefix else prompt
-                        if not is_prefix:
-                            # 历史被改过：旧 thread 里对不上，开新对话带交接包
-                            send_prompt = build_handoff(state, prompt, reason="历史变更重开")
-                            thread_path, force_new, new_thread = None, True, True
+                        send_prompt = _delta_prompt(delta, prompt, session_messages)
+                        if delta_mode.startswith("fallback"):
+                            send_prompt = ("（宿主上下文已更新，以下为最新消息）\n\n"
+                                           + send_prompt)
                     else:
+                        reason = "首轮"
                         force_new = new_thread = True
+                        sent_entries = list(session_messages or [])
                     if prompt_suffix:
                         send_prompt = send_prompt + chr(10) + chr(10) + prompt_suffix
+                    log.info("【会话文本】session=%s 决策=%s delta模式=%s "
+                             "delta条数=%d thread_path=%s attempt=%d",
+                             hashlib.sha256(session_key.encode()).hexdigest()[:8],
+                             reason, delta_mode, len(delta),
+                             thread_path or "无（新开）", attempt)
                 captured: dict = {}
                 yielded = False
                 chunks: list[str] = []
@@ -674,6 +693,19 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         q.put(("data", chunk))
                         if stop_event.is_set():
                             return
+                    if session_key:
+                        captured_path = captured.get("path")
+                        log.info("【会话文本】session=%s 捕获thread_path=%s",
+                                 hashlib.sha256(session_key.encode()).hexdigest()[:8],
+                                 captured_path or "未捕获")
+                        if thread_path and captured_path and captured_path != thread_path:
+                            # 打开原 thread 失败、引擎已转新开（engine 侧有日志）
+                            log.warning("【会话文本】复用thread失败已新开 "
+                                        "目标=%s 实际=%s", thread_path, captured_path)
+                            new_thread = True
+                        elif thread_path and not captured_path:
+                            log.warning("【会话文本】未捕获thread_path，保留原路径 %s",
+                                        thread_path)
                     # 内容已全部发出后的收尾动作逐个容错：失败只记日志，
                     # 绝不把已成功的流变成 error（下游会整轮标失败）。
                     for stage, fn in (
@@ -682,7 +714,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         ("record_chat", lambda: session_key and SESSIONS.record_chat(
                             session_key, session_messages or [], "".join(chunks),
                             cur_id, captured.get("path"),
-                            new_thread=new_thread, migrated=migrated)),
+                            new_thread=new_thread, migrated=migrated,
+                            sent_entries=sent_entries)),
                     ):
                         try:
                             fn()
