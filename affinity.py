@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import json
 import os
@@ -126,17 +127,108 @@ def _is_system(msg: dict) -> bool:
 def _truncate_system(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
-    head = text[: limit * 2 // 3].rstrip()
-    tail = text[-(limit // 3):].lstrip()
+    marker = "\n\n……（设定中间约 %d 字已省略）……\n\n" % len(text)
+    budget = max(0, limit - len(marker))
+    head = text[: budget * 2 // 3].rstrip()
+    tail = text[-(budget // 3):].lstrip() if budget >= 3 else ""
     omitted = len(text) - len(head) - len(tail)
     return f"{head}\n\n……（设定中间约 {omitted} 字已省略）……\n\n{tail}"
 
 
-def _system_update_entry(system_texts: list[str], limit: int) -> dict:
-    body = _truncate_system("\n\n".join(system_texts), limit)
+# system 每轮带动态内容（时间/日期/ID/计数/画布状态），整段重发会把
+# 用户短句淹没、模型转而回应设定本身。复用 thread 时只附实质差异段：
+# 先剔除动态行、遮罩动态字段，再比较剩余设定行。
+_DYNAMIC_LINE_RE = re.compile(
+    r"(当前时间|当前日期|现在时间|时间[:：]|日期[:：]|画布|节点数|节点数量|"
+    r"计数|数量[:：]|状态[:：]|timestamp|current[_ ]?(time|date)|"
+    r"canvas|node[_ ]?count|\bcount\s*[:：])", re.IGNORECASE)
+_DYNAMIC_TOKEN_RES = (
+    # 日期 / 时间（含中文年月日时分）
+    re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?"),
+    re.compile(r"\d{1,2}[:：]\d{2}(?:[:：]\d{2})?"),
+    re.compile(r"\d{1,2}月\d{1,2}日"),
+    re.compile(r"(?:星期|周)[一二三四五六日天]"),
+    # UUID / 长十六进制 / 长数字 ID
+    re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+               r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    re.compile(r"\b[0-9a-fA-F]{16,}\b"),
+    re.compile(r"\b\d{6,}\b"),
+    # id/编号/计数类键值
+    re.compile(r"(?i)\b(id|uuid|编号|序号|计数|count|total)\s*[:：=]\s*\S+"),
+)
+
+
+def _mask_dynamic(text: str) -> str:
+    for rx in _DYNAMIC_TOKEN_RES:
+        text = rx.sub("§", text)
+    return text
+
+
+def _system_lines(texts: list[str]) -> list[tuple[str, str]]:
+    """(遮罩归一化行, 原行) 列表，动态行整行剔除、空行剔除。"""
+    out = []
+    for text in texts or []:
+        for raw in str(text or "").splitlines():
+            line = raw.strip()
+            if not line or _DYNAMIC_LINE_RE.search(line):
+                continue
+            out.append((_norm_text(_mask_dynamic(line)), line))
+    return out
+
+
+def material_system_update(old_texts: list[str], new_texts: list[str],
+                           limit: int = 800) -> str | None:
+    """复用 thread 时 system 是否有实质变化；有则返回差异段（≤limit 字）。
+
+    动态字段（时间/日期/ID/计数/画布状态行）造成的差异不算实质，
+    返回 None 不附任何更新。实质差异只附新增/变更的设定行（纯删除时
+    附被移除行并注明），不重发整段设定。
+    """
+    old_lines = _system_lines(old_texts)
+    new_lines = _system_lines(new_texts)
+    if not new_lines:
+        return None
+    if not old_lines:
+        return _truncate_system("\n".join(line for _, line in new_lines), limit)
+
+    def _diff(src, dst):
+        """src 中有、dst 中没有的行（按遮罩归一化多重集比对）。"""
+        pool: dict[str, int] = {}
+        for norm, _ in dst:
+            pool[norm] = pool.get(norm, 0) + 1
+        out = []
+        for norm, raw in src:
+            if pool.get(norm, 0) > 0:
+                pool[norm] -= 1
+            else:
+                out.append(raw)
+        return out
+
+    added = _diff(new_lines, old_lines)
+    removed = _diff(old_lines, new_lines)
+    if not added and not removed:
+        return None
+    old_joined = "\n".join(norm for norm, _ in old_lines)
+    new_joined = "\n".join(norm for norm, _ in new_lines)
+    similarity = difflib.SequenceMatcher(None, old_joined, new_joined).ratio()
+    changed_chars = sum(len(x) for x in added + removed)
+    changed_ratio = changed_chars / max(len(old_joined), len(new_joined), 1)
+    # 小幅措辞抖动不附；成段新增/删除或整体相似度明显下降才算实质。
+    if similarity >= 0.97 and changed_chars < 40 and changed_ratio < 0.03:
+        return None
+    if added:
+        excerpt = "\n".join(added)
+        if removed:
+            excerpt += "\n（以下旧设定已移除：" + "；".join(removed)[:200] + "）"
+    else:
+        excerpt = "以下旧设定已移除，不再适用：\n" + "\n".join(removed)
+    return _truncate_system(excerpt, limit)
+
+
+def _system_update_entry(body: str) -> dict:
     return {"role": "system",
-            "content": f"{SYSTEM_UPDATE_MARKER}以下为宿主最新设定"
-                       f"（与此前冲突时以此为准）：\n{body}"}
+            "content": f"{SYSTEM_UPDATE_MARKER}以下仅为背景更新，"
+                       f"请直接回答最后的用户消息；与此前冲突时以此为准：\n{body}"}
 
 
 def _fallback_delta(incoming_ns: list[dict]) -> list[dict]:
@@ -148,14 +240,17 @@ def _fallback_delta(incoming_ns: list[dict]) -> list[dict]:
 
 
 def aligned_delta(state: dict | None, messages: list[dict],
-                  system_limit: int = 4000):
+                  system_limit: int = 800, full_system: bool = False):
     """复用已有 thread 时计算本轮要发送的增量，返回 (delta, mode)。
 
     mode 取值：initial（无已存历史，发全部）/ prefix（非 system 部分
     前缀对齐）/ anchor（后缀锚点对齐）/ fallback（找不到锚点，只发
-    最后一条 user/tool）/ system_only（只有 system 变了）/ empty；
-    system 同时变化时 mode 带 +system 后缀，delta 首条是截断后的
-    【宿主上下文更新】。system 变化单独处理，永不因此新开 thread。
+    最后一条 user/tool）/ system_only（只有 system 实质变化）/ empty；
+    附了 system 更新时 mode 带 +system 后缀，delta 首条是
+    【宿主上下文更新】。复用 thread 时 system 只附实质差异段
+    （≤system_limit 字，默认 800），动态字段差异不附；
+    full_system=True（迁移/轮换交接包）时附截断后的完整设定。
+    system 变化单独处理，永不因此新开 thread。
     """
     stored = list((state or {}).get("chat_history") or [])
     incoming = list(messages or [])
@@ -163,14 +258,21 @@ def aligned_delta(state: dict | None, messages: list[dict],
     incoming_sys = [str(m.get("content") or "") for m in incoming if _is_system(m)]
     stored_ns = [m for m in stored if not _is_system(m)]
     incoming_ns = [m for m in incoming if not _is_system(m)]
-    system_changed = bool(incoming_sys) and (
-        _norm_text("\n\n".join(stored_sys)) != _norm_text("\n\n".join(incoming_sys)))
+    if full_system:
+        changed = bool(incoming_sys) and (
+            _norm_text("\n\n".join(stored_sys))
+            != _norm_text("\n\n".join(incoming_sys)))
+        update_body = (_truncate_system("\n\n".join(incoming_sys), system_limit)
+                       if changed else None)
+    else:
+        update_body = material_system_update(stored_sys, incoming_sys,
+                                             limit=system_limit)
 
     if not stored:
         return list(incoming), "initial"
     if not incoming_ns:
-        if system_changed:
-            return [_system_update_entry(incoming_sys, system_limit)], "system_only"
+        if update_body:
+            return [_system_update_entry(update_body)], "system_only"
         return [], "empty"
 
     delta: list[dict] | None = None
@@ -202,12 +304,56 @@ def aligned_delta(state: dict | None, messages: list[dict],
             # 3) 完全对不上：只发最后一条 user/tool
             delta, mode = _fallback_delta(incoming_ns), "fallback"
 
-    if system_changed:
-        update = _system_update_entry(incoming_sys, system_limit)
+    if update_body:
+        update = _system_update_entry(update_body)
         if not delta:
             return [update], "system_only"
         return [update] + delta, mode + "+system"
     return delta, mode
+
+
+def render_delta_prompt(delta: list[dict], full_prompt: str = "",
+                        messages: list[dict] | None = None,
+                        middle: str = "") -> str:
+    """把增量条目拼成发给 Muse 的一条消息（纯函数）。
+
+    排版：system 更新在最前（明确仅为背景），middle（工具协议完整版/
+    提醒）居中，用户最新消息放最后且原文发送——不加「用户：」标签、
+    不被设定包裹。delta 只有一条 user/tool 时直接发原文。delta 为空
+    （重试）只重发最后一条 user/tool 原文。
+    """
+    entries = [m for m in (delta or []) if str(m.get("content") or "").strip()]
+    if not entries:
+        for msg in reversed(messages or []):
+            if (msg.get("role") or "") in ("user", "tool") and msg.get("content"):
+                entries = [msg]
+                break
+        else:
+            return (middle + "\n\n" + full_prompt).strip() if middle else full_prompt
+    systems = [m for m in entries if _is_system(m)]
+    turns = [m for m in entries if not _is_system(m)]
+    parts: list[str] = []
+    for msg in systems:
+        text = str(msg.get("content") or "").strip()
+        if text.startswith(SYSTEM_UPDATE_MARKER):
+            parts.append(text)
+        else:
+            parts.append("背景与任务设定（仅为背景，请直接回答最后的用户消息）：\n"
+                         + text)
+    if middle:
+        parts.append(middle.strip())
+    for idx, msg in enumerate(turns):
+        text = str(msg.get("content") or "").strip()
+        role = msg.get("role") or "user"
+        if idx == len(turns) - 1 and role in ("user", "tool"):
+            parts.append(text)  # 最新消息原文放最后
+        elif role == "assistant":
+            parts.append(f"助手：\n{text}")
+        elif role == "tool":
+            parts.append(text)
+        else:
+            parts.append(f"用户：\n{text}")
+    return "\n\n".join(parts) or full_prompt
 
 
 def _format_entry(entry: dict) -> str:
@@ -322,6 +468,7 @@ class SessionStore:
                 "thread_path": None,
                 "transcript": [],
                 "chat_history": [],
+                "tools_signature": None,
                 "turns": 0,
                 "thread_turns": 0,
                 "thread_chars": 0,
@@ -373,7 +520,8 @@ class SessionStore:
 
     def record_chat(self, key: str, messages: list[dict], assistant_text: str,
                     account_id, thread_path, new_thread: bool = False,
-                    migrated: bool = False, sent_entries: list[dict] | None = None):
+                    migrated: bool = False, sent_entries: list[dict] | None = None,
+                    tools_signature: str | None = None):
         """记录一轮文本对话：transcript 只追加增量，chat_history 存全量。
 
         sent_entries 给定时 transcript 只追加实际发送的增量条目
@@ -382,6 +530,9 @@ class SessionStore:
         chat_history 始终更新为全量最新，保证下一轮锚点可用。
         合成的【宿主上下文更新】不进 transcript（全量 system 已在
         chat_history 里），免得每轮动态 system 把交接包撑爆。
+        tools_signature：本轮发了工具协议完整版时传签名落盘，之后
+        同 thread 只发提醒；传空串清除（实际新开了 thread 却只发了
+        提醒，下一轮须重发完整版）；None 表示不改。
         """
         with self._lock:
             state = self._ensure_locked(key)
@@ -405,6 +556,8 @@ class SessionStore:
             if assistant_text:
                 history.append({"role": "assistant", "content": assistant_text})
             state["chat_history"] = history[-200:]
+            if tools_signature is not None:
+                state["tools_signature"] = tools_signature or None
             if migrated:
                 state["migrations"] = int(state.get("migrations") or 0) + 1
             self._finish_locked(state, account_id, thread_path, new_thread,
@@ -625,6 +778,50 @@ def describe_params(params) -> str:
     if len(props) > 30:
         lines.append("      - …（其余 %d 个参数省略）" % (len(props) - 30))
     return "\n".join(lines)[:4000]
+
+
+TOOL_REMINDER = ("（如需宿主动作，仍按此前指令通道输出 JSON；"
+                 "普通回复直接回答用户最新消息。）")
+
+
+def tools_signature(tools, tool_choice=None) -> str | None:
+    """tools 集合签名：工具名+描述+参数结构+tool_choice 的哈希。
+
+    无工具或 tool_choice=none 时返回 None。签名存 session state，
+    同一 thread 内签名不变时工具协议完整版只发首轮，其余轮次
+    只发一行提醒，避免整段协议每轮淹没用户消息。
+    """
+    defs = tool_definitions(tools)
+    if not defs:
+        return None
+    mode, forced = normalize_tool_choice(tool_choice, tools)
+    if mode == "none":
+        return None
+    canonical = {
+        "choice": [mode, forced],
+        "tools": [{"name": fn.get("name"),
+                   "description": fn.get("description") or "",
+                   "parameters": fn.get("parameters") or {}}
+                  for fn in defs],
+    }
+    blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def tool_prompt_mode(state: dict | None, signature: str | None,
+                     force_full: bool = False) -> str:
+    """本轮工具协议发完整版还是提醒：返回 full/reminder/none。
+
+    首轮/迁移/轮换（force_full）、签名变化、或 state 里还没存过
+    签名时发完整版；同 thread 签名一致时只发一行提醒；无 tools
+    不发。
+    """
+    if not signature:
+        return "none"
+    if force_full or (state or {}).get("tools_signature") != signature:
+        return "full"
+    return "reminder"
 
 
 def build_tools_prompt(tools, tool_choice=None) -> str:

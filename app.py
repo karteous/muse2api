@@ -67,11 +67,13 @@ from store import (
     min_expiry,
     needs_one_tap_renewal,
 )
-from affinity import (SessionStore, aligned_delta, build_handoff, build_tools_prompt,
+from affinity import (SYSTEM_UPDATE_MARKER, TOOL_REMINDER, SessionStore,
+                      aligned_delta, build_handoff, build_tools_prompt,
                       describe_params as _describe_params,
                       decide_stream_error, latest_media_result,
-                      parse_tool_calls, prompts_differ,
-                      resolve_session_key, tool_marker_present, tool_names)
+                      parse_tool_calls, prompts_differ, render_delta_prompt,
+                      resolve_session_key, tool_marker_present, tool_names,
+                      tool_prompt_mode, tools_signature)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -311,16 +313,11 @@ def _normalized_chat_messages(messages) -> list[dict]:
 
 
 def _delta_prompt(delta: list[dict], full_prompt: str,
-                  messages: list[dict] | None = None) -> str:
-    if not delta:
-        # 历史与已存完全一致（重试）：只重发最后一条 user/tool，
-        # 绝不把全量历史再塞进复用的 thread。
-        for msg in reversed(messages or []):
-            if (msg.get("role") or "") in ("user", "tool") and msg.get("content"):
-                return str(msg["content"])
-        return full_prompt
-    msgs = [ChatMessage(role=d["role"], content=d["content"]) for d in delta]
-    return build_chat_prompt(msgs) or full_prompt
+                  messages: list[dict] | None = None,
+                  middle: str = "") -> str:
+    # 排版在 affinity.render_delta_prompt：system 更新在前、工具协议
+    # 居中、用户最新消息原文放最后，不被设定包裹。
+    return render_delta_prompt(delta, full_prompt, messages, middle=middle)
 
 IMAGE_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
@@ -548,7 +545,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      reference_images: list[str] | None = None,
                      session_key: str | None = None,
                      session_messages: list[dict] | None = None,
-                     prompt_suffix: str = ""):
+                     prompt_suffix: str = "",
+                     tool_signature: str | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup.
 
     带 session_key 时：同 session 串行、硬绑已存账号并复用同一 thread，
@@ -632,39 +630,72 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 new_thread = False
                 send_prompt = prompt
                 sent_entries: list[dict] = []
+                tool_mode = "none"
+                tool_sig_store: str | None = None
                 if session_key:
                     # 有 thread_path 且非迁移/轮换时绝不因历史对不上新开：
                     # Toonflow 每轮重发历史且 system 含动态内容，前缀几乎
                     # 必对不上，旧逻辑据此每轮新开旁聊。改用锚点对齐算
-                    # 增量（aligned_delta），system 变化附上下文更新。
-                    delta, delta_mode = aligned_delta(state, session_messages or [])
+                    # 增量（aligned_delta）。
+                    # 降噪：复用轮 system 只附实质差异段、工具协议同
+                    # thread 只首轮发完整版其余一行提醒，用户最新消息
+                    # 原文放最后——否则几千字设定+协议把短句淹没，模型
+                    # 转而回应设定/延续旧开场。迁移/轮换交接包仍带
+                    # 完整设定与完整工具协议。
+                    reuse = bool(state and state.get("thread_path")
+                                 and not migrated and not rotation)
+                    handoff = bool(not reuse and state
+                                   and state.get("transcript"))
+                    delta, delta_mode = aligned_delta(
+                        state, session_messages or [],
+                        system_limit=4000 if handoff else 800,
+                        full_system=handoff)
                     sent_entries = delta
-                    if migrated or rotation or (state and state.get("transcript")
-                                                and not state.get("thread_path")):
+                    tool_mode = tool_prompt_mode(
+                        state, tool_signature, force_full=not reuse)
+                    if tool_mode == "full" and not prompt_suffix:
+                        tool_mode = "none"
+                    middle = (prompt_suffix if tool_mode == "full"
+                              else TOOL_REMINDER if tool_mode == "reminder"
+                              else "")
+                    if tool_mode == "full":
+                        tool_sig_store = tool_signature
+                    if handoff:
                         reason = ("迁移" if migrated else
                                   "轮换" if rotation else "无thread_path")
-                        current = _delta_prompt(delta, prompt, session_messages)
+                        current = _delta_prompt(delta, prompt,
+                                                session_messages,
+                                                middle=middle)
                         send_prompt = build_handoff(
                             state, current,
                             reason="额度迁移" if migrated else "对话轮换")
                         force_new = new_thread = True
-                    elif state and state.get("thread_path"):
+                    elif reuse:
                         reason = "复用thread"
                         thread_path = state["thread_path"]
-                        send_prompt = _delta_prompt(delta, prompt, session_messages)
-                        if delta_mode.startswith("fallback"):
-                            send_prompt = ("（宿主上下文已更新，以下为最新消息）\n\n"
-                                           + send_prompt)
+                        send_prompt = _delta_prompt(delta, prompt,
+                                                    session_messages,
+                                                    middle=middle)
                     else:
                         reason = "首轮"
                         force_new = new_thread = True
                         sent_entries = list(session_messages or [])
-                    if prompt_suffix:
-                        send_prompt = send_prompt + chr(10) + chr(10) + prompt_suffix
+                        send_prompt = _delta_prompt(sent_entries, prompt,
+                                                    session_messages,
+                                                    middle=middle)
+                    system_chars = sum(
+                        len(str(m.get("content") or "")) for m in delta
+                        if str(m.get("content") or "").startswith(
+                            SYSTEM_UPDATE_MARKER))
                     log.info("【会话文本】session=%s 决策=%s delta模式=%s "
-                             "delta条数=%d thread_path=%s attempt=%d",
+                             "delta条数=%d system更新=%s 工具协议=%s "
+                             "send_prompt字数=%d thread_path=%s attempt=%d",
                              hashlib.sha256(session_key.encode()).hexdigest()[:8],
                              reason, delta_mode, len(delta),
+                             f"{system_chars}字" if system_chars else "无",
+                             {"full": "完整", "reminder": "提醒"}.get(
+                                 tool_mode, "无"),
+                             len(send_prompt),
                              thread_path or "无（新开）", attempt)
                 captured: dict = {}
                 yielded = False
@@ -703,6 +734,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             log.warning("【会话文本】复用thread失败已新开 "
                                         "目标=%s 实际=%s", thread_path, captured_path)
                             new_thread = True
+                            if tool_mode == "reminder":
+                                # 新 thread 里没有完整工具协议，清签名，
+                                # 下一轮重发完整版
+                                tool_sig_store = ""
                         elif thread_path and not captured_path:
                             log.warning("【会话文本】未捕获thread_path，保留原路径 %s",
                                         thread_path)
@@ -715,7 +750,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             session_key, session_messages or [], "".join(chunks),
                             cur_id, captured.get("path"),
                             new_thread=new_thread, migrated=migrated,
-                            sent_entries=sent_entries)),
+                            sent_entries=sent_entries,
+                            tools_signature=tool_sig_store)),
                     ):
                         try:
                             fn()
@@ -2422,6 +2458,10 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
     session_key = _session_key(http_request, req)
     tool_note = (build_tools_prompt(req.tools, req.tool_choice)
                  if CFG.tool_protocol else "")
+    # 同 session 同 thread 内工具协议完整版只发首轮/签名变化时，
+    # 其余轮次一行提醒（safe_chat_stream 内按 state 判定）。
+    tool_sig = (tools_signature(req.tools, req.tool_choice)
+                if tool_note else None)
     if tool_note and not session_key:
         # 放在末尾：开头是 agent 自己的 system 提示，夹在中间容易被忽略；
         # 紧贴用户消息之前，模型对末尾指令的遵守度明显更高。
@@ -2493,7 +2533,8 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
                     cookies, prompt, expires, timeout, account_id=acc_id,
                     reference_images=images, session_key=session_key,
                     session_messages=_normalized_chat_messages(req.messages),
-                    prompt_suffix=tool_note if session_key else ""))
+                    prompt_suffix=tool_note if session_key else "",
+            tool_signature=tool_sig if session_key else None))
                 if not tool_note:
                     for chunk in stream_gen:
                         yield from _emit(chunk)
@@ -2597,7 +2638,8 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
             cookies, prompt, expires, timeout, account_id=acc_id,
             reference_images=images, session_key=session_key,
             session_messages=_normalized_chat_messages(req.messages),
-            prompt_suffix=tool_note if session_key else ""))
+            prompt_suffix=tool_note if session_key else "",
+            tool_signature=tool_sig if session_key else None))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2684,6 +2726,10 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
     session_key = _session_key(http_request, req)
     tool_note = (build_tools_prompt(req.tools, req.tool_choice)
                  if CFG.tool_protocol else "")
+    # 同 session 同 thread 内工具协议完整版只发首轮/签名变化时，
+    # 其余轮次一行提醒（safe_chat_stream 内按 state 判定）。
+    tool_sig = (tools_signature(req.tools, req.tool_choice)
+                if tool_note else None)
     if tool_note and not session_key:
         prompt = prompt + "\n\n" + tool_note
     if session_key:
@@ -2786,7 +2832,8 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
                         cookies, prompt, expires, timeout, account_id=acc_id,
                         reference_images=images, session_key=session_key,
                         session_messages=_normalized_chat_messages(messages),
-                        prompt_suffix=tool_note if session_key else ""):
+                        prompt_suffix=tool_note if session_key else "",
+                        tool_signature=tool_sig if session_key else None):
                     full += chunk
                     if not tool_note or mode == "text":
                         yield _delta(chunk)
@@ -2840,7 +2887,8 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
             cookies, prompt, expires, timeout, account_id=acc_id,
             reference_images=images, session_key=session_key,
             session_messages=_normalized_chat_messages(messages),
-            prompt_suffix=tool_note if session_key else ""))
+            prompt_suffix=tool_note if session_key else "",
+            tool_signature=tool_sig if session_key else None))
 
     try:
         text = await asyncio.to_thread(run)

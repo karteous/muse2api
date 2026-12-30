@@ -24,7 +24,8 @@ class AlignedDeltaTest(unittest.TestCase):
         self.assertEqual(delta, [{"role": "user", "content": "继续"}])
 
     def test_system_change_with_new_message(self):
-        # Toonflow 典型形态：system 每轮带动态画布状态，前缀必对不上
+        # Toonflow 典型形态：system 每轮带动态画布状态/时间，前缀必
+        # 对不上，但动态差异不算实质变化，不附 system 更新淹没短句
         stored = [{"role": "system", "content": "设定 画布:空 时间:10:00"},
                   {"role": "user", "content": "画一只猫"},
                   {"role": "assistant", "content": "好的"}]
@@ -33,11 +34,8 @@ class AlignedDeltaTest(unittest.TestCase):
                 {"role": "assistant", "content": "好的"},
                 {"role": "user", "content": "再画一只狗"}]
         delta, mode = aligned_delta(state_of(stored), msgs)
-        self.assertEqual(mode, "prefix+system")
-        self.assertEqual(len(delta), 2)
-        self.assertTrue(delta[0]["content"].startswith(SYSTEM_UPDATE_MARKER))
-        self.assertIn("画布:有猫", delta[0]["content"])
-        self.assertEqual(delta[1], {"role": "user", "content": "再画一只狗"})
+        self.assertEqual(mode, "prefix")
+        self.assertEqual(delta, [{"role": "user", "content": "再画一只狗"}])
 
     def test_system_only(self):
         stored = [{"role": "system", "content": "旧设定"},
