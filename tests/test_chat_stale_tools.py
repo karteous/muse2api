@@ -8,7 +8,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from affinity import (build_tools_prompt, chat_baseline_is_stable,
-                      chat_baseline_signature, chat_reply_ready,
+                      chat_baseline_needs_wait, chat_baseline_signature,
+                      chat_reply_ready, first_token_wait_action,
                       is_stale_chat_text, tool_names)
 
 for _name, _attrs in (("proxy", {"HTTPProxyRelay": object,
@@ -25,7 +26,8 @@ OLD = "你好 Wilson，我能帮你做这些：生图、修图。"
 
 
 def sample(cnt=1, user=1, txt=OLD, stop=False, after=False):
-    return {"cnt": cnt, "user_cnt": user, "txt": txt, "stop": stop,
+    return {"cnt": cnt, "total": cnt, "all_total": cnt + user,
+            "user_cnt": user, "txt": txt, "stop": stop,
             "after_last_user": after}
 
 
@@ -86,7 +88,7 @@ class ChatReplyReadyTest(unittest.TestCase):
 class ChatStreamTurnStaleTest(unittest.TestCase):
     def test_old_reply_not_yielded_new_reply_is(self):
         eng = engine_mod.MuseEngine.__new__(engine_mod.MuseEngine)
-        eng._stable_chat_baseline = lambda: sample(cnt=1, user=1)
+        eng._stable_chat_baseline = lambda **kw: sample(cnt=1, user=1)
         eng._send = lambda prompt: None
         new = sample(cnt=2, user=2, txt="现在是下午四点。", after=True)
         seq = [sample(cnt=2, user=2),          # 旧文本 + cnt 增加：拦截
@@ -116,6 +118,147 @@ def big_tools(n=30):
                                                "items": {"type": "string"}}}})
                               for j in range(12)])}}}
         for i in range(n)]
+
+
+
+class BaselineWaitTest(unittest.TestCase):
+    def test_needs_wait_only_reuse_and_all_zero(self):
+        zero = sample(cnt=0, user=0, txt="")
+        self.assertTrue(chat_baseline_needs_wait(zero, True))
+        self.assertFalse(chat_baseline_needs_wait(zero, False))
+        self.assertFalse(chat_baseline_needs_wait(sample(cnt=0, user=1, txt=""), True))
+        self.assertFalse(chat_baseline_needs_wait(sample(cnt=1, user=0), True))
+
+    def test_reuse_baseline_waits_for_bubbles(self):
+        eng = engine_mod.MuseEngine.__new__(engine_mod.MuseEngine)
+        seq = [sample(cnt=0, user=0, txt=""), sample(cnt=0, user=0, txt=""),
+               sample(cnt=1, user=1), sample(cnt=1, user=1),
+               sample(cnt=1, user=1), sample(cnt=1, user=1)]
+        eng._poll_chat_full = lambda: seq.pop(0) if seq else sample()
+        eng._scroll_chat_fraction = lambda f: None
+        eng._scroll_bottom = lambda: None
+        with mock.patch.object(engine_mod.time, "sleep", lambda *_: None):
+            base = eng._stable_chat_baseline(reuse_thread=True)
+        self.assertEqual(base["cnt"], 1)
+        self.assertEqual(base["txt"], OLD)
+        self.assertIn("baseline_wait_s", base)
+
+
+class FirstTokenWaitActionTest(unittest.TestCase):
+    def act(self, **kw):
+        base = dict(elapsed=0.0, timeout=300.0)
+        base.update(kw)
+        return first_token_wait_action(**base)
+
+    def test_no_stop_original_40s(self):
+        self.assertEqual(self.act(elapsed=39), "wait")
+        self.assertEqual(self.act(elapsed=40), "timeout")
+        self.assertEqual(self.act(elapsed=100), "timeout")
+
+    def test_stop_present_extends_to_180(self):
+        self.assertEqual(self.act(elapsed=60, stop_present=True), "wait")
+        self.assertEqual(self.act(elapsed=179, stop_present=True), "wait")
+        self.assertEqual(self.act(elapsed=180, stop_present=True), "fallback")
+        self.assertEqual(self.act(elapsed=180, stop_present=True,
+                                  fallback_done=True), "timeout")
+
+    def test_stop_capped_by_timeout(self):
+        self.assertEqual(self.act(elapsed=59, timeout=60,
+                                  stop_present=True), "wait")
+        self.assertEqual(self.act(elapsed=60, timeout=60,
+                                  stop_present=True), "fallback")
+        self.assertEqual(self.act(elapsed=60, timeout=60, stop_present=True,
+                                  fallback_done=True), "timeout")
+
+    def test_stop_gone_grace_then_fallback(self):
+        self.assertEqual(self.act(elapsed=50, seen_stop=True,
+                                  stop_gone_elapsed=5), "wait")
+        self.assertEqual(self.act(elapsed=60, seen_stop=True,
+                                  stop_gone_elapsed=10), "fallback")
+        self.assertEqual(self.act(elapsed=60, seen_stop=True,
+                                  stop_gone_elapsed=10,
+                                  fallback_done=True), "timeout")
+
+
+class _FakeClock:
+    def __init__(self, step=5.0):
+        self.t = 0.0
+        self.step = step
+
+    def now(self):
+        return self.t
+
+    def sleep(self, _dt):
+        self.t += self.step
+
+
+class ChatStreamFirstTokenWaitTest(unittest.TestCase):
+    def make_engine(self, poll):
+        eng = engine_mod.MuseEngine.__new__(engine_mod.MuseEngine)
+        eng._stable_chat_baseline = lambda **kw: sample(cnt=0, user=0, txt="")
+        eng._send = lambda prompt: None
+        eng._poll_chat_full = poll
+        eng._agent_text = lambda: ""
+        eng.page = types.SimpleNamespace(js=lambda *a, **k: "")
+        return eng
+
+    def test_stop_present_beyond_40s_still_gets_text(self):
+        clock = _FakeClock(step=5.0)
+        new = sample(cnt=1, user=1, txt="现在是下午四点。", after=True)
+
+        def poll():
+            # 前 50 秒只有 stop、无文本（旧逻辑 40 秒就超时）
+            if clock.t < 50:
+                return sample(cnt=0, user=1, txt="", stop=True, after=None)
+            return dict(new)
+
+        eng = self.make_engine(poll)
+        out = "".join(eng._chat_stream_turn(
+            "现在几点", 300, None, reuse_thread=True,
+            _now=clock.now, _sleep=clock.sleep))
+        self.assertEqual(out, "现在是下午四点。")
+        self.assertGreater(clock.t, 40)
+
+    def test_stop_gone_grace_fallback_extracts(self):
+        clock = _FakeClock(step=5.0)
+
+        def poll():
+            if clock.t < 10:
+                return sample(cnt=0, user=1, txt="", stop=True, after=None)
+            return sample(cnt=0, user=1, txt="", stop=False, after=None)
+
+        eng = self.make_engine(poll)
+        eng._agent_text = lambda: "兜底取到的回复。"
+        # 兜底拿到首字后第二阶段采样仍为空文本会一直等到 deadline：
+        # 让 poll 在兜底后返回同文本以便稳定收尾。
+        orig_poll = eng._poll_chat_full
+        state = {"fb": False}
+        real_agent_text = eng._agent_text
+
+        def agent_text():
+            state["fb"] = True
+            return real_agent_text()
+        eng._agent_text = agent_text
+
+        def poll2():
+            if state["fb"]:
+                return sample(cnt=1, user=1, txt="兜底取到的回复。",
+                              after=True)
+            return orig_poll()
+        eng._poll_chat_full = poll2
+        out = "".join(eng._chat_stream_turn(
+            "现在几点", 300, None, reuse_thread=True,
+            _now=clock.now, _sleep=clock.sleep))
+        self.assertEqual(out, "兜底取到的回复。")
+
+    def test_no_stop_still_times_out_at_40(self):
+        clock = _FakeClock(step=5.0)
+        eng = self.make_engine(
+            lambda: sample(cnt=0, user=1, txt="", stop=False, after=None))
+        with self.assertRaises(engine_mod.MuseGenerationError):
+            "".join(eng._chat_stream_turn(
+                "现在几点", 300, None, _now=clock.now, _sleep=clock.sleep))
+        self.assertLessEqual(clock.t, 50)
 
 
 class ToolsPromptCompactTest(unittest.TestCase):

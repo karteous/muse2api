@@ -35,7 +35,8 @@ import unicodedata
 
 from affinity import (attachment_sources, baseline_is_stable,
                       baseline_signature, chat_baseline_is_stable,
-                      chat_baseline_signature, chat_reply_ready,
+                      chat_baseline_needs_wait, chat_baseline_signature,
+                      chat_reply_ready, first_token_wait_action,
                       is_stale_chat_text, media_candidate_ready,
                       submission_evidence,
                       prompts_differ, stream_delta, valid_thread_path)
@@ -2663,6 +2664,14 @@ class MuseEngine:
         "var all=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'));"
         "var bs=all.filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
         "var userBs=all.filter(function(b){return /chat-user-bubble/.test(b.className||'');});"
+        # scope 选错/气泡挂在 scope 外时退到 document 全局找，避免
+        # 明明在生成（stop 在）却采样不到任何 agent 气泡。
+        "if(!bs.length){var gall=[].slice.call(document.querySelectorAll("
+        "'div[class*=\"hatch-chat-groupable-bubble\"]'));"
+        "bs=gall.filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "if(!userBs.length)userBs=gall.filter(function(b){"
+        "return /chat-user-bubble/.test(b.className||'');});"
+        "if(gall.length>all.length)all=gall;}"
         "var nonEmpty=bs.filter(function(b){return ((b.innerText||'').trim().length)>0;});"
         "var last=nonEmpty.length?nonEmpty[nonEmpty.length-1]:null;"
         "var txt=last?(last.innerText||'').trim():'';"
@@ -2674,7 +2683,8 @@ class MuseEngine:
         "||document.querySelector('button[aria-label*=\"Stop\" i]')"
         "||document.querySelector('button[aria-label*=\"停止\"]'));"
         "return JSON.stringify({cnt:nonEmpty.length,total:bs.length,"
-        "userCnt:userBs.length,afterLastUser:after,txt:txt,stop:stop});})()"
+        "allTotal:all.length,userCnt:userBs.length,"
+        "afterLastUser:after,txt:txt,stop:stop});})()"
     )
 
     def _agent_text(self) -> str:
@@ -2704,6 +2714,8 @@ class MuseEngine:
                 d = json.loads(raw)
                 after = d.get("afterLastUser")
                 return {"cnt": int(d.get("cnt") or 0),
+                        "total": int(d.get("total") or 0),
+                        "all_total": int(d.get("allTotal") or 0),
                         "user_cnt": int(d.get("userCnt") or 0),
                         "txt": (d.get("txt") or "").strip(),
                         "stop": bool(d.get("stop")),
@@ -2711,25 +2723,44 @@ class MuseEngine:
                         else None}
         except Exception:
             pass
-        return {"cnt": 0, "user_cnt": 0, "txt": "", "stop": False,
-                "after_last_user": None}
+        return {"cnt": 0, "total": 0, "all_total": 0, "user_cnt": 0,
+                "txt": "", "stop": False, "after_last_user": None}
 
     def _poll_chat(self) -> tuple[int, str, bool]:
         d = self._poll_chat_full()
         return d["cnt"], d["txt"], d["stop"]
 
-    def _stable_chat_baseline(self) -> dict:
+    def _stable_chat_baseline(self, reuse_thread: bool = False) -> dict:
         """发送前把聊天基线采样到稳定，返回最后一次采样。
 
         复用 thread 时旧气泡可能因虚拟列表懒加载还没进 DOM，只采样
         一次会让 base_agent 偏低、base_text 不是真最后回复，发送后
-        旧气泡冒出来被误判新回复。有历史时先上下滚动触发渲染，再
-        连续采样到签名稳定（上限约 3 秒）；新对话无气泡时两次一致
-        即走，不拖慢。基线取采样中 agent 数最大值对应的最后文本，
-        宁可多拦旧文本不可漏拦。
+        旧气泡冒出来被误判新回复。导航回旧 thread 后气泡甚至可能
+        还没渲染（采样全 0 且签名“稳定”），复用时先等气泡出现
+        （上限约 10 秒，期间滚动到底触发虚拟列表），仍全 0 记
+        warning 后继续。有历史时再上下滚动触发渲染、连续采样到
+        签名稳定（上限约 3 秒）；新对话无气泡时两次一致即走，
+        不拖慢。基线取采样中 agent 数最大值对应的最后文本，
+        宁可多拦旧文本不可漏拦。返回 dict 带 baseline_wait_s。
         """
-        budget_end = time.monotonic() + 3.0
+        wait_started = time.monotonic()
         first = self._poll_chat_full()
+        if chat_baseline_needs_wait(first, reuse_thread):
+            wait_end = wait_started + 10.0
+            while time.monotonic() < wait_end:
+                self._scroll_bottom()
+                time.sleep(0.25)
+                first = self._poll_chat_full()
+                if not chat_baseline_needs_wait(first, reuse_thread):
+                    break
+            if chat_baseline_needs_wait(first, reuse_thread):
+                log.warning("【文本基线】复用thread等气泡渲染 %.1fs 后"
+                            "仍全0（agent=0 user=0 total=%d），页面可能"
+                            "未加载完，继续发送",
+                            time.monotonic() - wait_started,
+                            int(first.get("total") or 0))
+        baseline_wait_s = time.monotonic() - wait_started
+        budget_end = time.monotonic() + 3.0
         best = first
         has_history = bool(first["cnt"] or first["user_cnt"]
                            or first["txt"])
@@ -2754,6 +2785,8 @@ class MuseEngine:
                 break
             time.sleep(0.2)
         self._scroll_bottom()
+        best = dict(best)
+        best["baseline_wait_s"] = baseline_wait_s
         return best
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
@@ -2768,13 +2801,14 @@ class MuseEngine:
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=True, thread_path=thread_path,
-                          force_new=force_new_thread)
+        reused = self.reset_thread(for_chat=True, thread_path=thread_path,
+                                   force_new=force_new_thread)
         refs = list(reference_images or [])
         upload = self._attach_images(refs) if refs else None
         yielded_any = False
         try:
-            for chunk in self._chat_stream_turn(prompt, timeout, stop_event):
+            for chunk in self._chat_stream_turn(
+                    prompt, timeout, stop_event, reuse_thread=bool(reused)):
                 yielded_any = True
                 yield chunk
         finally:
@@ -2790,82 +2824,142 @@ class MuseEngine:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
-    def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
-        base = self._stable_chat_baseline()
+    def _chat_stream_turn(self, prompt: str, timeout: int, stop_event,
+                          reuse_thread: bool = False,
+                          _now=None, _sleep=None):
+        # _now/_sleep 供测试注入假时钟（首字等待逻辑不真等几十秒）。
+        now = _now or time.time
+        sleep = _sleep or time.sleep
+        base = self._stable_chat_baseline(reuse_thread=reuse_thread)
         base_agent, base_text = base["cnt"], base["txt"]
         base_user = base["user_cnt"]
+        baseline_wait_s = float(base.get("baseline_wait_s") or 0.0)
         self._send(prompt)
 
-        t_sent = time.time()
+        t_sent = now()
         deadline = t_sent + timeout
-        first_token_deadline = min(deadline, t_sent + 40.0)
         sent, last, stable = "", None, 0
         got_first = False
         seen_stop = False
+        stop_present = False
+        stop_gone_at = None
+        fallback_done = False
         stale_blocked = 0
         user_seen = False
         user_warn_logged = False
         first_token_at = None
+        last_sample = {"cnt": 0, "total": 0, "all_total": 0,
+                       "user_cnt": 0, "txt": "", "stop": False}
 
         def _log_done(reason):
+            first_wait = ((first_token_at - t_sent) if first_token_at
+                          else now() - t_sent)
             log.info("【文本取回复】base_agent=%d base_user=%d "
-                     "base_text字数=%d 首字等待=%.1fs 见过stop=%s "
-                     "用户气泡已确认=%s 拦截旧文本=%d次 回复字数=%d %s",
+                     "base_text字数=%d 基线等待=%.1fs 首字等待=%.1fs "
+                     "见过stop=%s 当前stop=%s total气泡=%d "
+                     "all_total=%d 当前user=%d 用户气泡已确认=%s "
+                     "拦截旧文本=%d次 回复字数=%d %s",
                      base_agent, base_user, len(base_text),
-                     (first_token_at - t_sent) if first_token_at else -1,
-                     seen_stop, user_seen, stale_blocked, len(sent), reason)
+                     baseline_wait_s, first_wait,
+                     seen_stop, stop_present,
+                     int(last_sample.get("total") or 0),
+                     int(last_sample.get("all_total") or 0),
+                     int(last_sample.get("user_cnt") or 0),
+                     user_seen, stale_blocked, len(sent), reason)
 
         # 1. 等待助手生成并开始吐字（高频 60ms 采样）。旧回复文本永不
         # yield：懒加载让 cnt 增加但 cur 仍是上一轮回复时继续等新文本；
         # 新文本还要过证据门槛（stop/DOM 位置/气泡增多），见
-        # affinity.chat_reply_ready。
-        while time.time() < first_token_deadline:
+        # affinity.chat_reply_ready。首字期限见 first_token_wait_action：
+        # stop 在场说明正在生成，不按 40 秒判超时；stop 消失后宽限
+        # 10 秒并兜底提取一次；从没见过 stop 才走原 40 秒。
+        while True:
             if stop_event is not None and stop_event.is_set():
                 _log_done("客户端断开")
                 return
-            time.sleep(0.06)
+            sleep(0.06)
             sample = self._poll_chat_full()
+            last_sample = sample
             cur, has_stop = sample["txt"], sample["stop"]
-            seen_stop = seen_stop or has_stop
+            if has_stop:
+                seen_stop = True
+                stop_gone_at = None
+            elif seen_stop and stop_gone_at is None:
+                stop_gone_at = now()
+            stop_present = has_stop
             if sample["user_cnt"] > base_user:
                 user_seen = True
             if is_stale_chat_text(cur, base_text):
                 stale_blocked += 1
-            if not chat_reply_ready(
+            if chat_reply_ready(
                     cur=cur, base_text=base_text, cnt=sample["cnt"],
                     base_cnt=base_agent, seen_stop=seen_stop,
-                    after_last_user=sample["after_last_user"],
+                    after_last_user=sample.get("after_last_user"),
                     user_cnt=sample["user_cnt"], base_user_cnt=base_user):
-                elapsed = time.time() - t_sent
-                if elapsed > 14.0:
-                    if not user_seen and not seen_stop \
-                            and not user_warn_logged:
-                        # 消息可能没真发出去；只记日志不误杀慢生成，
-                        # 首字超时仍由 first_token_deadline 兜底。
-                        log.warning("【文本取回复】发送 %.0fs 后仍无新用户"
-                                    "气泡且未见 stop，发送可能失败"
-                                    "（base_user=%d 当前user=%d）",
-                                    elapsed, base_user, sample["user_cnt"])
-                        user_warn_logged = True
-                    try:
-                        tail = self.page.js(
-                            "document.body.innerText.slice(-500)") or ""
-                    except Exception:
-                        tail = ""
-                    if "Still sending" in tail or "Connecting..." in tail:
-                        _log_done("云端连接超时")
-                        raise MuseDeliveryError(
-                            "云端 VM 连接超时 (Still sending)")
+                delta = stream_delta(sent, cur)
+                if delta:
+                    sent += delta
+                    first_token_at = now()
+                    yield delta
+                    last = cur
+                    got_first = True
+                    break
+                # 文本就绪但增量为空（与已发相同）：继续等，不误判超时
+            elapsed = now() - t_sent
+            if elapsed > 14.0 and not user_seen and not seen_stop \
+                    and not user_warn_logged:
+                # 消息可能没真发出去；只记日志不误杀慢生成。
+                log.warning("【文本取回复】发送 %.0fs 后仍无新用户"
+                            "气泡且未见 stop，发送可能失败"
+                            "（base_user=%d 当前user=%d total=%d）",
+                            elapsed, base_user, sample["user_cnt"],
+                            int(sample.get("total") or 0))
+                user_warn_logged = True
+            if elapsed > 14.0 and not seen_stop:
+                try:
+                    tail = self.page.js(
+                        "document.body.innerText.slice(-500)") or ""
+                except Exception:
+                    tail = ""
+                if "Still sending" in tail or "Connecting..." in tail:
+                    _log_done("云端连接超时")
+                    raise MuseDeliveryError(
+                        "云端 VM 连接超时 (Still sending)")
+            action = first_token_wait_action(
+                elapsed=elapsed, timeout=timeout,
+                stop_present=has_stop, seen_stop=seen_stop,
+                stop_gone_elapsed=(None if stop_gone_at is None
+                                   else now() - stop_gone_at),
+                fallback_done=fallback_done)
+            if action == "wait":
                 continue
-
-            delta = stream_delta(sent, cur)
-            if delta:
-                sent += delta
-                first_token_at = time.time()
-                yield delta
-                last = cur
-                got_first = True
-                break
+            if action == "fallback":
+                # 兜底提取：全局选择器找最后 agent 气泡（_agent_text
+                # 本就是 document 全局），旧文本仍不放行。
+                fallback_done = True
+                fb = ""
+                try:
+                    fb = (self._agent_text() or "").strip()
+                except Exception:
+                    fb = ""
+                log.info("【文本取回复】首字兜底提取 elapsed=%.1fs "
+                         "stop=%s total=%d all_total=%d user=%d "
+                         "兜底字数=%d",
+                         elapsed, has_stop,
+                         int(sample.get("total") or 0),
+                         int(sample.get("all_total") or 0),
+                         sample["user_cnt"], len(fb))
+                if fb and not is_stale_chat_text(fb, base_text):
+                    delta = stream_delta(sent, fb)
+                    if delta:
+                        sent += delta
+                        first_token_at = now()
+                        yield delta
+                        last = fb
+                        got_first = True
+                        break
+                continue
+            break
 
         if not got_first:
             _log_done("首字超时")
@@ -2873,14 +2967,16 @@ class MuseEngine:
 
         # 2. 持续捕获增量文本。采样偶尔滚回旧气泡（cur 变回基线旧
         # 回复）时跳过，不把旧文本当新段落补发。
-        while time.time() < deadline:
+        while now() < deadline:
             if stop_event is not None and stop_event.is_set():
                 _log_done("客户端断开")
                 return
-            time.sleep(0.06)
+            sleep(0.06)
             sample = self._poll_chat_full()
+            last_sample = sample
             cur, has_stop = sample["txt"], sample["stop"]
             seen_stop = seen_stop or has_stop
+            stop_present = has_stop
             if sample["user_cnt"] > base_user:
                 user_seen = True
             if not cur:

@@ -712,6 +712,56 @@ def chat_reply_ready(*, cur, base_text, cnt: int = 0, base_cnt: int = 0,
     return bool(seen_stop or cnt > base_cnt or user_cnt > base_user_cnt)
 
 
+def chat_baseline_needs_wait(sample, reuse_thread: bool) -> bool:
+    """复用已有 thread 时气泡全 0 是否还要等渲染。
+
+    导航回旧 thread 后虚拟列表可能还没把气泡挂进 DOM，此时采样
+    到的 0/0 不是真基线，签名再稳定也不能当基线用；新对话本来
+    就没有气泡，不等。
+    """
+    if not reuse_thread:
+        return False
+    sample = sample or {}
+    return not (int(sample.get("cnt") or 0)
+                or int(sample.get("user_cnt") or 0)
+                or _norm_text(sample.get("txt")))
+
+
+def first_token_wait_action(*, elapsed: float, timeout: float,
+                            stop_present: bool = False,
+                            seen_stop: bool = False,
+                            stop_gone_elapsed: float | None = None,
+                            fallback_done: bool = False,
+                            base_limit: float = 40.0,
+                            stop_limit: float = 180.0,
+                            grace: float = 10.0) -> str:
+    """首字还没等到时下一步动作：wait / fallback / timeout。
+
+    - 从没见过 stop：原 40 秒逻辑（发送失败类不拖）。
+    - stop 还在：Muse 正在生成，期限延长到 min(timeout, 180 秒)，
+      到期先做一次兜底文本提取（fallback），仍无才超时。
+    - stop 见过又消失：生成可能已结束但气泡没被识别，宽限
+      grace 秒，之后兜底提取一次，仍无才超时。
+    - 总 timeout 到期同样先兜底一次（见过 stop 时）。
+    """
+    elapsed = max(0.0, float(elapsed))
+    timeout = max(0.0, float(timeout))
+    seen = bool(seen_stop or stop_present)
+    if elapsed >= timeout:
+        return "fallback" if seen and not fallback_done else "timeout"
+    if stop_present:
+        if elapsed < min(timeout, max(base_limit, stop_limit)):
+            return "wait"
+        return "fallback" if not fallback_done else "timeout"
+    if seen:
+        gone = 0.0 if stop_gone_elapsed is None else max(
+            0.0, float(stop_gone_elapsed))
+        if gone < grace and elapsed < timeout:
+            return "wait"
+        return "fallback" if not fallback_done else "timeout"
+    return "wait" if elapsed < base_limit else "timeout"
+
+
 def submission_evidence(*, user_cnt: int = 0, base_user_cnt: int = 0,
                         stop: bool = False, composer_len: int = 0,
                         had_text: bool = True,
