@@ -34,7 +34,10 @@ import uuid
 import unicodedata
 
 from affinity import (attachment_sources, baseline_is_stable,
-                      baseline_signature, media_candidate_ready,
+                      baseline_signature, chat_baseline_is_stable,
+                      chat_baseline_signature, chat_reply_ready,
+                      is_stale_chat_text, media_candidate_ready,
+                      submission_evidence,
                       prompts_differ, stream_delta, valid_thread_path)
 from cdp import CDP, http_json
 from proxy import HTTPProxyRelay, request_proxy_context
@@ -1662,6 +1665,10 @@ class MuseEngine:
     )
 
     def _send(self, prompt: str):
+        # 发送前用户气泡基线：点发送后靠它确认消息真提交了。
+        # 超长 prompt（工具协议+设定上万字）粘贴后点击可能没生效，
+        # 不确认就进取回复阶段会把旧回复当新回复返回。
+        base_user = self._poll_chat_full()["user_cnt"]
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
@@ -1703,7 +1710,16 @@ class MuseEngine:
         val_len = self.page.js(_SETTER_JS % json.dumps(prompt)) or 0
         if not val_len and len(prompt) < 500:
             self.page.send("Input.insertText", {"text": prompt})
-            self.page.js(_SETTER_JS % json.dumps(prompt))
+            val_len = self.page.js(_SETTER_JS % json.dumps(prompt)) or 0
+        if prompt.strip() and val_len < len(prompt) // 2:
+            # 文字没进输入框就点发送只会发空/残缺消息，更不能把
+            # 输入框为空误判成已提交。
+            log.warning("【发送确认】submitted=none attempt=0 "
+                        "输入框仅 %d/%d 字，判定未提交",
+                        val_len, len(prompt))
+            raise MuseDeliveryError(
+                "提示词未进入输入框（%d/%d 字），已停止发送"
+                % (val_len, len(prompt)))
 
         # 等待发送按钮就绪并点击
         clicked = "no-button"
@@ -1715,26 +1731,94 @@ class MuseEngine:
                 break
             time.sleep(0.08)
 
-        if clicked != "clicked":
-            # 兜底：Ctrl+Enter 或普通 Enter
-            for combo in ({"modifiers": 1}, {}):
-                for t in ("keyDown", "char", "keyUp"):
-                    params = {"type": t, "key": "Enter", "code": "Enter",
-                              "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
-                              "modifiers": combo.get("modifiers", 0)}
-                    if t == "char":
-                        params["text"] = "\r"
-                        params["unmodifiedText"] = "\r"
-                    self.page.send("Input.dispatchKeyEvent", params)
-                time.sleep(1.0)
-                try:
-                    if self.page.js("!(document.querySelector('textarea')||{value:''}).value"):
-                        clicked = "enter-sent"
-                        break
-                except Exception:
-                    pass
-        time.sleep(0.3)
-        return clicked
+        # 确认提交：用户气泡增加 / stop 出现 / 输入框清空（宽限后）。
+        # 未确认且文字还在输入框时重试：再点发送 -> Enter -> Ctrl+Enter，
+        # 每次重试前先复查，用户气泡已增加绝不再点（防重复提交）。
+        attempts = 1
+        evidence, remaining = self._confirm_submitted(
+            base_user, had_text=bool(prompt.strip()), wait=3.0)
+        retries = ("click", "enter", "ctrl-enter")
+        for action in retries:
+            if evidence:
+                break
+            if remaining == 0 and prompt.strip():
+                # 输入框已空但无气泡/stop 证据：再点只会发空消息或
+                # 重复提交，不重试；宽限复查后按 composer_cleared 采信。
+                evidence, remaining = self._confirm_submitted(
+                    base_user, had_text=True, wait=2.0,
+                    accept_cleared=True)
+                break
+            attempts += 1
+            if action == "click":
+                clicked = self._click_send()
+            else:
+                self._press_enter(ctrl=(action == "ctrl-enter"))
+                clicked = "enter-sent"
+            evidence, remaining = self._confirm_submitted(
+                base_user, had_text=bool(prompt.strip()), wait=2.5)
+        if not evidence:
+            log.warning("【发送确认】submitted=none attempt=%d "
+                        "点击结果=%s 输入框剩余=%d字 prompt字数=%d "
+                        "base_user=%d，判定未提交",
+                        attempts, clicked, remaining, len(prompt),
+                        base_user)
+            raise MuseDeliveryError(
+                "提示词未提交成功（输入框仍剩 %d 字，点击结果 %s），"
+                "已停止取回复" % (remaining, clicked))
+        log.info("【发送确认】submitted=%s attempt=%d 点击结果=%s "
+                 "输入框剩余=%d字", evidence, attempts, clicked, remaining)
+        return clicked if clicked in ("clicked", "enter-sent") else "clicked"
+
+    def _composer_text_len(self) -> int:
+        try:
+            return int(self.page.js(
+                "(document.querySelector('textarea')||{value:''})"
+                ".value.length") or 0)
+        except Exception:  # noqa: BLE001
+            return -1
+
+    def _press_enter(self, ctrl: bool = False):
+        for t in ("keyDown", "char", "keyUp"):
+            params = {"type": t, "key": "Enter", "code": "Enter",
+                      "windowsVirtualKeyCode": 13,
+                      "nativeVirtualKeyCode": 13,
+                      "modifiers": 2 if ctrl else 0}
+            if t == "char":
+                params["text"] = "\r"
+                params["unmodifiedText"] = "\r"
+            try:
+                self.page.send("Input.dispatchKeyEvent", params)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _confirm_submitted(self, base_user: int, had_text: bool,
+                           wait: float, accept_cleared: bool = False):
+        """轮询确认消息已提交，返回 (证据名|None, 输入框剩余字数)。
+
+        accept_cleared 时等满 wait 仍无气泡/stop 才采信输入框清空；
+        否则清空不单独算证据（继续等气泡/stop 到 wait 结束）。
+        """
+        deadline = time.time() + wait
+        remaining = self._composer_text_len()
+        while True:
+            sample = self._poll_chat_full()
+            remaining = self._composer_text_len()
+            evidence = submission_evidence(
+                user_cnt=sample["user_cnt"], base_user_cnt=base_user,
+                stop=sample["stop"], composer_len=max(remaining, 0),
+                had_text=had_text, accept_cleared=False)
+            if evidence:
+                return evidence, max(remaining, 0)
+            if time.time() >= deadline:
+                break
+            time.sleep(0.2)
+        if accept_cleared:
+            evidence = submission_evidence(
+                composer_len=max(remaining, 0), had_text=had_text,
+                accept_cleared=True)
+            if evidence:
+                return evidence, max(remaining, 0)
+        return None, max(remaining, 0)
 
     def _composer_unsent(self) -> str:
         """输入框里还留着什么（没发出去的附件 / 文字）；空串 = 输入框是空的。读不到时按空处理（不误判）。"""
@@ -2576,14 +2660,21 @@ class MuseEngine:
         "els.sort(function(a,b){return b.scrollHeight-a.scrollHeight;});"
         "if(els[0])els[0].scrollTop=els[0].scrollHeight;"
         "var scope=document.querySelector('main,[class*=\"chat-scroll\"],[class*=\"hatch-chat-scroll\"]')||document.body;"
-        "var bs=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'))"
-        ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "var all=[].slice.call(scope.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'));"
+        "var bs=all.filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "var userBs=all.filter(function(b){return /chat-user-bubble/.test(b.className||'');});"
         "var nonEmpty=bs.filter(function(b){return ((b.innerText||'').trim().length)>0;});"
-        "var txt=nonEmpty.length?(nonEmpty[nonEmpty.length-1].innerText||'').trim():'';"
+        "var last=nonEmpty.length?nonEmpty[nonEmpty.length-1]:null;"
+        "var txt=last?(last.innerText||'').trim():'';"
+        # 最后 agent 气泡是否在最后 user 气泡之后：旧回复发送后位于新用户
+        # 气泡之前，据此否决旧气泡误取；取不到位置时返回 null 退回证据判定。
+        "var lastUser=userBs.length?userBs[userBs.length-1]:null;"
+        "var after=(last&&lastUser)?!!(lastUser.compareDocumentPosition(last)&4):null;"
         "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
         "||document.querySelector('button[aria-label*=\"Stop\" i]')"
         "||document.querySelector('button[aria-label*=\"停止\"]'));"
-        "return JSON.stringify({cnt:nonEmpty.length,total:bs.length,txt:txt,stop:stop});})()"
+        "return JSON.stringify({cnt:nonEmpty.length,total:bs.length,"
+        "userCnt:userBs.length,afterLastUser:after,txt:txt,stop:stop});})()"
     )
 
     def _agent_text(self) -> str:
@@ -2605,15 +2696,65 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             return 0
 
-    def _poll_chat(self) -> tuple[int, str, bool]:
+    def _poll_chat_full(self) -> dict:
+        """一次聊天采样：agent/user 气泡数、最后文本、stop、DOM 位置。"""
         try:
             raw = self.page.js(self._POLL_CHAT_JS)
             if raw:
                 d = json.loads(raw)
-                return int(d.get("cnt") or 0), (d.get("txt") or "").strip(), bool(d.get("stop"))
+                after = d.get("afterLastUser")
+                return {"cnt": int(d.get("cnt") or 0),
+                        "user_cnt": int(d.get("userCnt") or 0),
+                        "txt": (d.get("txt") or "").strip(),
+                        "stop": bool(d.get("stop")),
+                        "after_last_user": after if isinstance(after, bool)
+                        else None}
         except Exception:
             pass
-        return 0, "", False
+        return {"cnt": 0, "user_cnt": 0, "txt": "", "stop": False,
+                "after_last_user": None}
+
+    def _poll_chat(self) -> tuple[int, str, bool]:
+        d = self._poll_chat_full()
+        return d["cnt"], d["txt"], d["stop"]
+
+    def _stable_chat_baseline(self) -> dict:
+        """发送前把聊天基线采样到稳定，返回最后一次采样。
+
+        复用 thread 时旧气泡可能因虚拟列表懒加载还没进 DOM，只采样
+        一次会让 base_agent 偏低、base_text 不是真最后回复，发送后
+        旧气泡冒出来被误判新回复。有历史时先上下滚动触发渲染，再
+        连续采样到签名稳定（上限约 3 秒）；新对话无气泡时两次一致
+        即走，不拖慢。基线取采样中 agent 数最大值对应的最后文本，
+        宁可多拦旧文本不可漏拦。
+        """
+        budget_end = time.monotonic() + 3.0
+        first = self._poll_chat_full()
+        best = first
+        has_history = bool(first["cnt"] or first["user_cnt"]
+                           or first["txt"])
+        if has_history:
+            for fraction in (0.0, 0.5, 1.0):
+                if time.monotonic() >= budget_end:
+                    break
+                self._scroll_chat_fraction(fraction)
+                time.sleep(0.25)
+                sample = self._poll_chat_full()
+                if sample["cnt"] >= best["cnt"]:
+                    best = sample
+            self._scroll_bottom()
+        samples = []
+        required = 3 if has_history else 2
+        while time.monotonic() < budget_end:
+            sample = self._poll_chat_full()
+            if sample["cnt"] >= best["cnt"]:
+                best = sample
+            samples.append(chat_baseline_signature(sample))
+            if chat_baseline_is_stable(samples, required):
+                break
+            time.sleep(0.2)
+        self._scroll_bottom()
+        return best
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
@@ -2650,7 +2791,9 @@ class MuseEngine:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
-        base_agent, base_text, _ = self._poll_chat()
+        base = self._stable_chat_baseline()
+        base_agent, base_text = base["cnt"], base["txt"]
+        base_user = base["user_cnt"]
         self._send(prompt)
 
         t_sent = time.time()
@@ -2658,41 +2801,93 @@ class MuseEngine:
         first_token_deadline = min(deadline, t_sent + 40.0)
         sent, last, stable = "", None, 0
         got_first = False
+        seen_stop = False
+        stale_blocked = 0
+        user_seen = False
+        user_warn_logged = False
+        first_token_at = None
 
-        # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
+        def _log_done(reason):
+            log.info("【文本取回复】base_agent=%d base_user=%d "
+                     "base_text字数=%d 首字等待=%.1fs 见过stop=%s "
+                     "用户气泡已确认=%s 拦截旧文本=%d次 回复字数=%d %s",
+                     base_agent, base_user, len(base_text),
+                     (first_token_at - t_sent) if first_token_at else -1,
+                     seen_stop, user_seen, stale_blocked, len(sent), reason)
+
+        # 1. 等待助手生成并开始吐字（高频 60ms 采样）。旧回复文本永不
+        # yield：懒加载让 cnt 增加但 cur 仍是上一轮回复时继续等新文本；
+        # 新文本还要过证据门槛（stop/DOM 位置/气泡增多），见
+        # affinity.chat_reply_ready。
         while time.time() < first_token_deadline:
             if stop_event is not None and stop_event.is_set():
+                _log_done("客户端断开")
                 return
             time.sleep(0.06)
-            cnt, cur, has_stop = self._poll_chat()
-            if not cur or (cnt <= base_agent and cur == base_text):
-                if time.time() - t_sent > 14.0:
+            sample = self._poll_chat_full()
+            cur, has_stop = sample["txt"], sample["stop"]
+            seen_stop = seen_stop or has_stop
+            if sample["user_cnt"] > base_user:
+                user_seen = True
+            if is_stale_chat_text(cur, base_text):
+                stale_blocked += 1
+            if not chat_reply_ready(
+                    cur=cur, base_text=base_text, cnt=sample["cnt"],
+                    base_cnt=base_agent, seen_stop=seen_stop,
+                    after_last_user=sample["after_last_user"],
+                    user_cnt=sample["user_cnt"], base_user_cnt=base_user):
+                elapsed = time.time() - t_sent
+                if elapsed > 14.0:
+                    if not user_seen and not seen_stop \
+                            and not user_warn_logged:
+                        # 消息可能没真发出去；只记日志不误杀慢生成，
+                        # 首字超时仍由 first_token_deadline 兜底。
+                        log.warning("【文本取回复】发送 %.0fs 后仍无新用户"
+                                    "气泡且未见 stop，发送可能失败"
+                                    "（base_user=%d 当前user=%d）",
+                                    elapsed, base_user, sample["user_cnt"])
+                        user_warn_logged = True
                     try:
-                        tail = self.page.js("document.body.innerText.slice(-500)") or ""
+                        tail = self.page.js(
+                            "document.body.innerText.slice(-500)") or ""
                     except Exception:
                         tail = ""
                     if "Still sending" in tail or "Connecting..." in tail:
-                        raise MuseDeliveryError("云端 VM 连接超时 (Still sending)")
+                        _log_done("云端连接超时")
+                        raise MuseDeliveryError(
+                            "云端 VM 连接超时 (Still sending)")
                 continue
 
             delta = stream_delta(sent, cur)
             if delta:
                 sent += delta
+                first_token_at = time.time()
                 yield delta
                 last = cur
                 got_first = True
                 break
 
         if not got_first:
+            _log_done("首字超时")
             raise MuseGenerationError("等待助手首字响应超时")
 
-        # 2. 持续捕获增量文本
+        # 2. 持续捕获增量文本。采样偶尔滚回旧气泡（cur 变回基线旧
+        # 回复）时跳过，不把旧文本当新段落补发。
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
+                _log_done("客户端断开")
                 return
             time.sleep(0.06)
-            cnt, cur, has_stop = self._poll_chat()
+            sample = self._poll_chat_full()
+            cur, has_stop = sample["txt"], sample["stop"]
+            seen_stop = seen_stop or has_stop
+            if sample["user_cnt"] > base_user:
+                user_seen = True
             if not cur:
+                continue
+            if is_stale_chat_text(cur, base_text) \
+                    and not is_stale_chat_text(sent, base_text):
+                stale_blocked += 1
                 continue
 
             if cur != last:
@@ -2705,11 +2900,14 @@ class MuseEngine:
                 stable += 1
                 # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
                 if not has_stop and stable >= 10:
+                    _log_done("完成")
                     return
                 # Stop 按钮仍在时助手可能处于后台检索/多阶段思考，允许等待至 stable >= 1500（约 90s，总时长仍受 deadline 约束）(#85)
                 if has_stop and stable >= 1500:
+                    _log_done("stop长稳完成")
                     return
 
+        _log_done("回复超时")
         raise MuseGenerationError("等待助手回复超时")
 
     def chat(self, cookies: dict, prompt: str, expires: dict | None = None,

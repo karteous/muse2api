@@ -2510,6 +2510,11 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
 
             def _close(finish):
                 nonlocal finished
+                # 红字诊断：正常收尾留一行，确认 finish/usage/DONE 都发了
+                log.info("【chat流收尾】finish_reason=%s content字数=%d "
+                         "发usage=%s 发DONE=True",
+                         finish, len(sent_text),
+                         _want_usage(req.stream_options))
                 yield _sse(_chat_chunk(cid, created, model, {},
                                        finish=finish))
                 if _want_usage(req.stream_options):

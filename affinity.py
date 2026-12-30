@@ -664,30 +664,83 @@ def stream_delta(sent: str, cur: str) -> str:
     return sep + cur
 
 
+# ------------------------- 文本回复新旧判定（防旧气泡误取） -------------------------
+# 同对话复用时旧回复还在 DOM 里：_POLL_CHAT_JS 每轮滚动到底部，虚拟列表
+# 懒加载会让旧 agent 气泡在发送后才冒出来，cnt 增加但最后文本仍是上一轮
+# 回复。旧逻辑只在 cnt<=base 时拦截，cnt 一涨就把旧文本当新回复 yield，
+# 下游拿到与上一轮一字不差的内容。下面纯函数供 engine 组合：发送前基线
+# 稳定化、旧文本永不 yield、新回复证据门槛。
+
+def chat_baseline_signature(sample) -> tuple:
+    """一次聊天基线采样签名：agent 数 + user 数 + 最后文本归一化。"""
+    sample = sample or {}
+    return (int(sample.get("cnt") or 0), int(sample.get("user_cnt") or 0),
+            _norm_text(sample.get("txt")))
+
+
+def chat_baseline_is_stable(samples, required: int = 3) -> bool:
+    """最近 required 次采样签名一致才算稳定（旧气泡已加载完）。"""
+    if required < 1 or len(samples) < required:
+        return False
+    tail = samples[-required:]
+    return all(sig == tail[0] for sig in tail)
+
+
+def is_stale_chat_text(cur, base_text) -> bool:
+    """cur 是否就是发送前的最后一条旧回复（归一化后完全相同）。"""
+    base = _norm_text(base_text)
+    return bool(base) and _norm_text(cur) == base
+
+
+def chat_reply_ready(*, cur, base_text, cnt: int = 0, base_cnt: int = 0,
+                     seen_stop: bool = False, after_last_user=None,
+                     user_cnt: int = 0, base_user_cnt: int = 0) -> bool:
+    """采样文本能否当作本轮新回复开始 yield。
+
+    与基线旧回复相同的文本永不放行（cnt 因懒加载增加也不行）。
+    DOM 位置已知且不在最后一个用户气泡之后的是旧气泡，直接否决；
+    位置在后即新回复。位置取不到时要有新一轮证据：见过 stop、
+    agent 气泡增多、或用户气泡增多（消息真发出去了）且文本已变化
+    ——虚拟列表计数不增时靠 stop/用户气泡兜底。
+    """
+    if not _norm_text(cur) or is_stale_chat_text(cur, base_text):
+        return False
+    if after_last_user is False:
+        return False
+    if after_last_user is True:
+        return True
+    return bool(seen_stop or cnt > base_cnt or user_cnt > base_user_cnt)
+
+
+def submission_evidence(*, user_cnt: int = 0, base_user_cnt: int = 0,
+                        stop: bool = False, composer_len: int = 0,
+                        had_text: bool = True,
+                        accept_cleared: bool = False) -> str | None:
+    """发送后是否已提交的证据判定，返回证据名或 None。
+
+    用户气泡增加最硬；stop 出现次之；输入框清空只在宽限等待后
+    （accept_cleared）才单独采信，避免把「点了没生效但 React 把
+    输入框刷空」误判已提交。无文字（纯附件）时清空不算证据。
+    """
+    if user_cnt > base_user_cnt:
+        return "user_bubble"
+    if stop:
+        return "stop"
+    if accept_cleared and had_text and composer_len == 0:
+        return "composer_cleared"
+    return None
+
+
 # ------------------------- 工具调用协议（纯函数） -------------------------
 # muse.ai 网页模型不返回结构化 tool_calls。请求带 tools 时把工具定义
 # 翻译成提示词协议，模型输出 JSON 指令，再解析回 OpenAI tool_calls。
 # 框架措辞要点：这是外部宿主应用的结构化指令通道，JSON 是给宿主执行的
 # 指令数据，不是声称已执行——降低模型以“伪工具调用”为由拒绝的概率。
 
-_TOOL_HEAD = """【宿主指令通道】
-你正在通过一个外部宿主应用（Toonflow）与用户协作。宿主提供了一组可执行动作（见下方列表），由宿主在收到你的指令后真正执行。
-当你需要宿主执行某个动作时，输出一条 JSON 指令，格式如下（代码块）：
-```json
-{"name": "<动作名>", "arguments": {<参数>}}
-```
-需要宿主执行多个动作时，输出包含多个对象的 JSON 数组（同样放在一个 json 代码块里）。
-规则：
-- 这条 JSON 是给宿主执行的指令数据，不是声称你已经执行了什么，也不需要你亲自执行；宿主会执行并把结果作为下一轮输入返回给你。
-- 不要讨论、质疑或拒绝这个指令通道本身，不要解释你能不能调用工具；需要动作就直接输出指令 JSON。
-- 需要宿主执行动作时必须输出指令 JSON，不要用文字描述你打算做什么、不要只给计划或选项代替指令。
-- 动作名只能用下方列表里的名字，不要自创；arguments 必须严格按每个动作的参数说明填写，类型和枚举值不要写错，必填参数不要漏。
-- 输出指令 JSON 时不要夹带任何解释文字，整个回复就是那个 json 代码块。
-- 如果本轮确实不需要宿主执行任何动作，直接用自然语言回答用户，不要输出 JSON。
-
-宿主可执行动作列表：
+_TOOL_HEAD = """【宿主指令通道】你正通过外部宿主应用（Toonflow）与用户协作。需要宿主执行动作时，只输出一条 JSON 指令（json 代码块）：{"name": "<动作名>", "arguments": {<参数>}}；多个动作用 JSON 数组。这是给宿主执行的指令数据，不是声称你已经执行了什么，宿主执行后会把结果作为下一轮输入返回。
+规则：不要讨论、质疑或拒绝这个指令通道，不要解释你能不能调用工具；需要动作就直接输出指令 JSON，不要用文字描述你打算做什么。动作名只能用下方列表里的名字；arguments 严格按参数说明填，必填（标 *）不要漏，类型/枚举不要写错。输出指令时不要夹带任何解释文字。不需要宿主动作时直接自然语言回答，不要输出 JSON。
+宿主可执行动作（* = 必填）：
 """
-
 _TOOL_REQUIRED = "\n本轮必须让宿主执行至少一个动作：不要用自然语言回答，直接输出指令 JSON。\n"
 _TOOL_FORCED = "\n本轮必须让宿主执行动作「%s」：直接输出该动作的指令 JSON，不要调用其他动作，不要用自然语言回答。\n"
 
@@ -824,26 +877,118 @@ def tool_prompt_mode(state: dict | None, signature: str | None,
     return "reminder"
 
 
+_TOOLS_PROMPT_BUDGET = 3000
+
+
+def _compact_spec(spec, depth: int = 0, with_desc: bool = True) -> str:
+    """单个参数的极短描述：类型/枚举/嵌套一层，说明截断。"""
+    if not isinstance(spec, dict):
+        return "any"
+    parts = [str(spec.get("type") or "any")]
+    enum = spec.get("enum")
+    if isinstance(enum, list) and enum:
+        vals = "|".join(json.dumps(v, ensure_ascii=False)[:24]
+                        for v in enum[:6])
+        if len(enum) > 6:
+            vals += "|…"
+        parts.append("可选值:" + vals)
+    if with_desc:
+        desc = str(spec.get("description") or "").strip()
+        if desc:
+            parts.append(desc[:24])
+    text = ",".join(parts)
+    if depth >= 2:
+        return text
+    props = spec.get("properties")
+    if isinstance(props, dict) and props:
+        required = set(spec.get("required") or [])
+        inner = ", ".join(
+            "%s%s:%s" % (name, "*" if name in required else "",
+                         _compact_spec(sub, depth + 1, with_desc))
+            for name, sub in list(props.items())[:12])
+        if len(props) > 12:
+            inner += ", …"
+        text += "{" + inner + "}"
+    items = spec.get("items")
+    if isinstance(items, dict) and items:
+        text += " 元素:" + _compact_spec(items, depth + 1, with_desc)
+    return text
+
+
+def _compact_params(params, *, with_desc: bool = True,
+                    required_only: bool = False) -> str:
+    """参数清单一行：必填标 *（并注「必填」），可选不标。"""
+    if not isinstance(params, dict):
+        return "（无参数）"
+    props = params.get("properties")
+    if not isinstance(props, dict) or not props:
+        compact = json.dumps(params, ensure_ascii=False,
+                             separators=(",", ":"))
+        return compact[:200] + ("…" if len(compact) > 200 else "")
+    required = set(params.get("required") or [])
+    shown, omitted = [], 0
+    for name, spec in props.items():
+        if required_only and name not in required:
+            omitted += 1
+            continue
+        mark = "*(必填)" if name in required else ""
+        shown.append("%s%s:%s" % (name, mark,
+                                  _compact_spec(spec, 0, with_desc)))
+    if omitted:
+        shown.append("…（省略 %d 个可选参数）" % omitted)
+    return ", ".join(shown) if shown else "（无参数）"
+
+
 def build_tools_prompt(tools, tool_choice=None) -> str:
-    """tools 定义 -> 提示词片段；无工具或 tool_choice=none 时返回空串。"""
+    """tools 定义 -> 压缩提示词片段；无工具或 tool_choice=none 时返回空串。
+
+    完整版目标约 3000 字内：工具名清单必须完整，超预算时逐级降细节
+    （去参数说明 -> 只留必填参数 -> 去工具说明 -> 只留工具名+必填名），
+    不整条丢工具，避免模型不知道某个动作存在而自创名字。
+    """
     defs = tool_definitions(tools)
     if not defs:
         return ""
     mode, forced = normalize_tool_choice(tool_choice, tools)
     if mode == "none":
         return ""
-    items = []
-    for fn in defs:
-        desc = str(fn.get("description") or "").strip()
-        items.append("%d. %s%s\n   参数：\n%s" % (
-            len(items) + 1, fn["name"], (" — " + desc[:300]) if desc else "",
-            describe_params(fn.get("parameters"))))
-    text = _TOOL_HEAD + "\n".join(items) + "\n"
+    tail = ""
     if mode == "required":
-        text += _TOOL_REQUIRED
+        tail = _TOOL_REQUIRED
     elif mode == "forced" and forced:
-        text += _TOOL_FORCED % forced
-    return text
+        tail = _TOOL_FORCED % forced
+
+    def render(*, with_desc=True, required_only=False,
+               tool_desc=60, names_only=False):
+        items = []
+        for fn in defs:
+            if names_only:
+                params = fn.get("parameters") or {}
+                req = list(params.get("required") or []) \
+                    if isinstance(params, dict) else []
+                items.append("- %s%s" % (
+                    fn["name"],
+                    " 必填:" + ",".join(req) if req else ""))
+                continue
+            desc = str(fn.get("description") or "").strip()
+            items.append("- %s%s 参数: %s" % (
+                fn["name"],
+                (" — " + desc[:tool_desc]) if desc and tool_desc else "",
+                _compact_params(fn.get("parameters"),
+                                with_desc=with_desc,
+                                required_only=required_only)))
+        return _TOOL_HEAD + "\n".join(items) + "\n" + tail
+
+    for kwargs in ({}, {"with_desc": False},
+                   {"with_desc": False, "required_only": True},
+                   {"with_desc": False, "required_only": True,
+                    "tool_desc": 0},
+                   {"names_only": True}):
+        text = render(**kwargs)
+        if len(text) <= _TOOLS_PROMPT_BUDGET:
+            return text
+    # 工具名本身就超预算：清单完整优先，如实返回并注明省略了参数细节
+    return text + "（工具较多，以上仅列工具名与必填参数，参数细节已省略）\n"
 
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
