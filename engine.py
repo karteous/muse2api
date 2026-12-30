@@ -2785,9 +2785,9 @@ class MuseEngine:
                                saved_count: int = 0, reason: str = ""):
         """记录对话回复收尾时的 DOM 媒体快照，便于排查卡片/选项格式。
 
-        设置环境变量 MUSE2API_DEBUG_CHAT_MEDIA=0 可关闭。
+        默认关闭，设置环境变量 MUSE2API_DEBUG_CHAT_MEDIA=1 可开启。
         """
-        if os.getenv("MUSE2API_DEBUG_CHAT_MEDIA", "1").strip() == "0":
+        if os.getenv("MUSE2API_DEBUG_CHAT_MEDIA", "0").strip() != "1":
             return
         try:
             js = self._CHAT_MEDIA_DEBUG_JS % json.dumps(sorted(baseline_sources or ()))

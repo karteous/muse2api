@@ -40,15 +40,28 @@ class ChatMediaCollectionTests(unittest.TestCase):
         self.eng = engine_module.MuseEngine(self.cfg)
 
     def test_no_new_images_returns_immediately_without_sleep(self):
-        self.eng.page = FakePage([{"ready": [], "loading": 0}, {"imgs": [], "bgs": [], "canvases": [], "videos": [], "iframes": [], "bigSvgs": 0, "shadowHosts": 0, "attTids": []}])
+        self.eng.page = FakePage([
+            {"ready": [], "loading": 0},
+            {"ready": [], "loading": 0},
+            {"imgs": [], "bgs": [], "canvases": [], "videos": [], "iframes": [], "bigSvgs": 0, "shadowHosts": 0, "attTids": []},
+        ])
         slept = []
-        out = self.eng._collect_chat_images(
-            {"https://old/1.png"}, _now=lambda: 0.0, _sleep=slept.append)
+        dump_path = os.path.join(self.cfg.data_dir, "debug-chat-media.json")
+        if os.path.exists(dump_path):
+            os.remove(dump_path)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSE2API_DEBUG_CHAT_MEDIA", None)
+            out = self.eng._collect_chat_images(
+                {"https://old/1.png"}, _now=lambda: 0.0, _sleep=slept.append)
         self.assertEqual(out, [])
         self.assertEqual(slept, [])
-        # baseline url is passed into JS filter
         self.assertIn("https://old/1.png", self.eng.page.calls[0])
-        dump_path = os.path.join(self.cfg.data_dir, "debug-chat-media.json")
+        self.assertFalse(os.path.exists(dump_path))
+
+        with patch.dict(os.environ, {"MUSE2API_DEBUG_CHAT_MEDIA": "1"}):
+            out = self.eng._collect_chat_images(
+                {"https://old/1.png"}, _now=lambda: 0.0, _sleep=slept.append)
+        self.assertEqual(out, [])
         self.assertTrue(os.path.isfile(dump_path))
         with open(dump_path, encoding="utf-8") as f:
             dumped = json.load(f)
@@ -214,6 +227,70 @@ class ChatMediaFormattingAndStreamTests(unittest.TestCase):
             "![选项 1](http://10.10.10.19:18610/v1/media/s1.webp)\n"
             "![选项 2](http://10.10.10.19:18610/v1/media/s2.webp)",
         )
+
+    def test_request_base_url_and_context_fallback(self):
+        class FakeURL:
+            scheme = "http"
+            netloc = "10.10.10.19:18610"
+
+        class FakeReq:
+            def __init__(self, headers):
+                self.headers = headers
+                self.url = FakeURL()
+
+        with patch.object(app.CFG, "public_base", ""):
+            self.assertEqual(
+                app._request_base_url(FakeReq({"host": "10.10.10.19:18610"})),
+                "http://10.10.10.19:18610",
+            )
+            self.assertEqual(
+                app._request_base_url(FakeReq({
+                    "x-forwarded-proto": "https, http",
+                    "x-forwarded-host": "muse.example.com, internal",
+                    "host": "127.0.0.1:18610",
+                })),
+                "https://muse.example.com",
+            )
+        with patch.object(app.CFG, "public_base", "https://configured.example.com/"):
+            self.assertEqual(
+                app._request_base_url(FakeReq({"host": "10.10.10.19:18610"})),
+                "https://configured.example.com",
+            )
+
+        store = Store(app.CFG)
+        store.accounts = []
+        store.tasks = {}
+        account = store.add_account({"hatch_sess": "fixture"}, "fixture")
+        pool = app.AccountPoolManager(store)
+        lock = app.ConcurrencyLock(1)
+
+        def fake_chat_stream(*args, on_media=None, **kwargs):
+            yield "ok"
+            if on_media is not None:
+                on_media([{"filename": "ctx.webp", "kind": "image", "alt": ""}])
+
+        with patch.object(app, "store", store), \
+             patch.object(app, "ACCOUNT_POOL", pool), \
+             patch.object(app, "GEN_LOCK", lock), \
+             patch.object(app, "_renew_and_persist", return_value=None), \
+             patch.object(app, "_sync_cookies"), \
+             patch.object(app.CFG, "public_base", ""), \
+             patch.object(app.engine, "start"), \
+             patch.object(app.engine, "close_current_page"), \
+             patch.object(app.engine, "chat_stream", side_effect=fake_chat_stream), \
+             app._with_request_base("http://10.10.10.19:18610"):
+            out = "".join(app.safe_chat_stream(
+                account["cookies"], "生成柴犬", None, 5, account["id"]))
+
+        self.assertEqual(out, "ok\n\n![图片](http://10.10.10.19:18610/v1/media/ctx.webp)")
+
+    def test_get_media_sets_webp_content_type(self):
+        os.makedirs(app.CFG.media_dir, exist_ok=True)
+        path = os.path.join(app.CFG.media_dir, "sample.webp")
+        with open(path, "wb") as f:
+            f.write(b"RIFF\x00\x00\x00\x00WEBP")
+        resp = app.get_media("sample.webp")
+        self.assertEqual(resp.media_type, "image/webp")
 
 
 if __name__ == "__main__":

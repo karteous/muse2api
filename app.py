@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 import asyncio
+import contextvars
 import copy
 from contextlib import contextmanager
 import base64
@@ -541,6 +542,54 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
     return store.get_account(acc_id)
 
 
+_REQUEST_BASE_URL: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "request_base_url", default=""
+)
+_MEDIA_TYPES = {
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+
+
+def _request_base_url(request: Request | None) -> str:
+    """返回对外可访问的 base URL：优先配置 public_base，否则从请求头推导。"""
+    pub = _public_base()
+    if pub:
+        return pub
+    if request is None:
+        return ""
+    proto = (
+        request.headers.get("x-forwarded-proto")
+        or request.url.scheme
+        or "http"
+    ).split(",", 1)[0].strip().lower()
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+        or ""
+    ).split(",", 1)[0].strip()
+    if proto in ("http", "https") and host:
+        return f"{proto}://{host}"
+    return ""
+
+
+@contextmanager
+def _with_request_base(base_url: str):
+    token = _REQUEST_BASE_URL.set(base_url or "")
+    try:
+        yield
+    finally:
+        _REQUEST_BASE_URL.reset(token)
+
+
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
                      reference_images: list[str] | None = None,
@@ -556,6 +605,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
     """
     q = queue.Queue(maxsize=100)
     stop_event = threading.Event()
+    media_base = _public_base() or _REQUEST_BASE_URL.get()
 
     def worker():
         cur_id = account_id
@@ -741,7 +791,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         if stop_event.is_set():
                             return
                     if media_items and not stop_event.is_set():
-                        media_md = _format_chat_media_markdown(media_items)
+                        media_md = _format_chat_media_markdown(media_items, base_url=media_base)
                         if media_md:
                             yielded = True
                             yielded_any = True
@@ -1464,18 +1514,18 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     return "，".join(parts)
 
 
-def media_url(name: str) -> str:
+def media_url(name: str, base_url: str | None = None) -> str:
     """媒体地址。
 
-    配了 public_base 就返回**绝对 URL** —— OpenAI 兼容客户端（以及各类智能体
-    平台）拿到 data[].url 后一般会直接渲染或下载，相对路径会被解析到客户端
-    自己的域名上，导致 404。public_base 为空时退回相对路径。
+    配了 public_base（或传入请求级 base_url）就返回**绝对 URL** —— OpenAI
+    兼容客户端（以及各类智能体平台）拿到 URL 后一般会直接渲染或下载，
+    相对路径会被解析到客户端自己的域名上，导致 404。为空时退回相对路径。
     """
-    base = _public_base()
+    base = (base_url if base_url is not None else _public_base()).rstrip("/")
     return f"{base}/v1/media/{name}" if base else f"/v1/media/{name}"
 
 
-def _format_chat_media_markdown(items: list[dict]) -> str:
+def _format_chat_media_markdown(items: list[dict], base_url: str | None = None) -> str:
     """把对话回复中捕获的候选图格式化为 Markdown 图片列表。"""
     lines: list[str] = []
     total = len(items)
@@ -1487,7 +1537,7 @@ def _format_chat_media_markdown(items: list[dict]) -> str:
         alt = raw_alt.replace("[", "").replace("]", "")
         if not alt or len(alt) > 40:
             alt = f"选项 {idx}" if total > 1 else "图片"
-        lines.append(f"![{alt}]({media_url(name)})")
+        lines.append(f"![{alt}]({media_url(name, base_url=base_url)})")
     return ("\n\n" + "\n".join(lines)) if lines else ""
 
 
@@ -2523,6 +2573,7 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
+    req_base = _request_base_url(http_request)
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -2579,42 +2630,43 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
                     session_messages=_normalized_chat_messages(req.messages),
                     prompt_suffix=tool_note if session_key else "",
             tool_signature=tool_sig if session_key else None))
-                if not tool_note:
-                    for chunk in stream_gen:
-                        yield from _emit(chunk)
-                    yield from _close("stop")
-                else:
-                    # 带 tools 时先缓冲：出现工具标记（代码块/JSON 指令）就
-                    # 缓冲到结束再解析，保证"简短文字+```json 调用```"能
-                    # 解析出 tool_calls 且正文不重复；长文本无标记才转直发。
-                    for chunk in stream_gen:
-                        if mode == "text":
+                with _with_request_base(req_base):
+                    if not tool_note:
+                        for chunk in stream_gen:
                             yield from _emit(chunk)
-                            continue
-                        buf += chunk
-                        if mode is None and tool_marker_present(buf):
-                            mode = "maybe_tool"
-                        elif mode is None and len(buf) > 800:
-                            mode = "text"
-                            yield from _emit(buf)
-                            buf = ""
-                    if mode == "text":
                         yield from _close("stop")
                     else:
-                        calls, rest = parse_tool_calls(buf, tool_names(req.tools))
-                        buf = ""
-                        if calls:
-                            if rest:
-                                yield from _emit(rest)
-                            for piece in tool_call_deltas(calls):
-                                yield _sse(_chat_chunk(
-                                    cid, created, model,
-                                    {"tool_calls": piece}))
-                            yield from _close("tool_calls")
-                        else:
-                            if rest:
-                                yield from _emit(rest)
+                        # 带 tools 时先缓冲：出现工具标记（代码块/JSON 指令）就
+                        # 缓冲到结束再解析，保证"简短文字+```json 调用```"能
+                        # 解析出 tool_calls 且正文不重复；长文本无标记才转直发。
+                        for chunk in stream_gen:
+                            if mode == "text":
+                                yield from _emit(chunk)
+                                continue
+                            buf += chunk
+                            if mode is None and tool_marker_present(buf):
+                                mode = "maybe_tool"
+                            elif mode is None and len(buf) > 800:
+                                mode = "text"
+                                yield from _emit(buf)
+                                buf = ""
+                        if mode == "text":
                             yield from _close("stop")
+                        else:
+                            calls, rest = parse_tool_calls(buf, tool_names(req.tools))
+                            buf = ""
+                            if calls:
+                                if rest:
+                                    yield from _emit(rest)
+                                for piece in tool_call_deltas(calls):
+                                    yield _sse(_chat_chunk(
+                                        cid, created, model,
+                                        {"tool_calls": piece}))
+                                yield from _close("tool_calls")
+                            else:
+                                if rest:
+                                    yield from _emit(rest)
+                                yield from _close("stop")
                 if acc_id:
                     try:
                         store.mark(acc_id, True, "")
@@ -2678,12 +2730,13 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images, session_key=session_key,
-            session_messages=_normalized_chat_messages(req.messages),
-            prompt_suffix=tool_note if session_key else "",
-            tool_signature=tool_sig if session_key else None))
+        with _with_request_base(req_base):
+            return "".join(safe_chat_stream(
+                cookies, prompt, expires, timeout, account_id=acc_id,
+                reference_images=images, session_key=session_key,
+                session_messages=_normalized_chat_messages(req.messages),
+                prompt_suffix=tool_note if session_key else "",
+                tool_signature=tool_sig if session_key else None))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2872,23 +2925,24 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
                     "output_index": 0, "content_index": 0,
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
-                for chunk in safe_chat_stream(
-                        cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images, session_key=session_key,
-                        session_messages=_normalized_chat_messages(messages),
-                        prompt_suffix=tool_note if session_key else "",
-                        tool_signature=tool_sig if session_key else None):
-                    full += chunk
-                    if not tool_note or mode == "text":
-                        yield _delta(chunk)
-                        continue
-                    buf += chunk
-                    if mode is None and tool_marker_present(buf):
-                        mode = "maybe_tool"
-                    elif mode is None and len(buf) > 800:
-                        mode = "text"
-                        yield _delta(buf)
-                        buf = ""
+                with _with_request_base(_request_base_url(http_request)):
+                    for chunk in safe_chat_stream(
+                            cookies, prompt, expires, timeout, account_id=acc_id,
+                            reference_images=images, session_key=session_key,
+                            session_messages=_normalized_chat_messages(messages),
+                            prompt_suffix=tool_note if session_key else "",
+                            tool_signature=tool_sig if session_key else None):
+                        full += chunk
+                        if not tool_note or mode == "text":
+                            yield _delta(chunk)
+                            continue
+                        buf += chunk
+                        if mode is None and tool_marker_present(buf):
+                            mode = "maybe_tool"
+                        elif mode is None and len(buf) > 800:
+                            mode = "text"
+                            yield _delta(buf)
+                            buf = ""
                 calls, text = (None, full)
                 if tool_note and mode != "text":
                     calls, text = parse_tool_calls(buf, tool_names(req.tools))
@@ -2926,13 +2980,16 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
+    responses_req_base = _request_base_url(http_request)
+
     def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images, session_key=session_key,
-            session_messages=_normalized_chat_messages(messages),
-            prompt_suffix=tool_note if session_key else "",
-            tool_signature=tool_sig if session_key else None))
+        with _with_request_base(responses_req_base):
+            return "".join(safe_chat_stream(
+                cookies, prompt, expires, timeout, account_id=acc_id,
+                reference_images=images, session_key=session_key,
+                session_messages=_normalized_chat_messages(messages),
+                prompt_suffix=tool_note if session_key else "",
+                tool_signature=tool_sig if session_key else None))
 
     try:
         text = await asyncio.to_thread(run)
@@ -3038,6 +3095,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, http_request: Reques
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
     timeout = int(CFG.chat_timeout)
+    req_base = _request_base_url(http_request)
 
     if req.stream:
         def sync_stream():
@@ -3065,16 +3123,17 @@ async def anthropic_messages(req: AnthropicMessagesRequest, http_request: Reques
                     "content_block": {"type": "text", "text": ""},
                 })
                 raw_out: list[str] = []
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id,
-                                              session_key=session_key,
-                                              session_messages=session_messages):
-                    raw_out.append(chunk)
-                    for piece in _pace_text(chunk):
-                        yield _sse_event("content_block_delta", {
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": {"type": "text_delta", "text": piece},
-                        })
+                with _with_request_base(req_base):
+                    for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id,
+                                                  session_key=session_key,
+                                                  session_messages=session_messages):
+                        raw_out.append(chunk)
+                        for piece in _pace_text(chunk):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": piece},
+                            })
                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
                 final_usage = _chat_usage(prompt, "".join(raw_out))
                 yield _sse_event("message_delta", {
@@ -3098,9 +3157,10 @@ async def anthropic_messages(req: AnthropicMessagesRequest, http_request: Reques
         )
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id,
-                                        session_key=session_key,
-                                        session_messages=session_messages))
+        with _with_request_base(req_base):
+            return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id,
+                                            session_key=session_key,
+                                            session_messages=session_messages))
 
     try:
         text = await asyncio.to_thread(run)
@@ -3134,7 +3194,8 @@ def get_media(name: str):
     p = os.path.join(CFG.media_dir, name)
     if not os.path.isfile(p):
         raise HTTPException(404, "文件不存在")
-    return FileResponse(p)
+    ext = os.path.splitext(name)[1].lower()
+    return FileResponse(p, media_type=_MEDIA_TYPES.get(ext))
 
 
 @app.get("/admin/generation-queue")
