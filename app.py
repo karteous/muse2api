@@ -67,7 +67,10 @@ from store import (
     min_expiry,
     needs_one_tap_renewal,
 )
-from affinity import SessionStore, build_handoff, incremental_messages, resolve_session_key
+from affinity import (SessionStore, build_handoff, build_tools_prompt,
+                      describe_params as _describe_params, incremental_messages,
+                      parse_tool_calls, resolve_session_key, tool_marker_present,
+                      tool_names)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -831,6 +834,7 @@ class ResponsesRequest(BaseModel):
     max_output_tokens: int | None = None
     timeout: int | None = None
     tools: list | None = None
+    tool_choice: object | None = None
     store: bool | None = None
     # 会话亲和标识（可选；header X-Session-Id 优先）
     user: str | None = None
@@ -1145,135 +1149,10 @@ def build_chat_prompt(messages: list[ChatMessage]) -> str:
 
 
 # ------------------------- 工具调用（function calling）适配 -------------------------
-# muse.ai 的网页模型**不会**返回结构化的 tool_calls，所以这里做一层协议适配：
-#   1) 请求带 tools 时，把工具定义翻译成提示词里的【工具调用协议】；
-#   2) 模型按协议输出 ```json {"tool": "...", "arguments": {...}} ```；
-#   3) 我们把这段解析回 OpenAI 的 tool_calls 交给下游 agent。
-#
-# 注意：这是"尽力适配"而非保证 —— 目标模型是通用对话模型，没有针对
-# function calling 做微调，遵守协议的程度需要实测观察。
-_TOOL_PROTOCOL_HEAD = """你可以根据需要调用以下工具来协助用户完成任务。
-若需调用工具，请直接输出如下格式的 JSON 代码块（不要包含其他多余解释）：
-```json
-{"name": "<工具名>", "arguments": {<参数>}}
-```
-如果需要调用多个工具，请输出包含多个对象的 JSON 数组。
-如果无需调用工具，请直接用自然语言回答。
-
-可用工具列表：
-"""
-
-
-def _describe_params(params) -> str:
-    """把 JSON Schema 的参数描述成易读的多行文本。"""
-    if not isinstance(params, dict):
-        return "      （无参数）"
-    props = params.get("properties") or {}
-    required = set(params.get("required") or [])
-    if not props:
-        return "      （无参数）"
-    lines = []
-    for name, spec in props.items():
-        spec = spec if isinstance(spec, dict) else {}
-        lines.append("      - %s (%s, %s)%s" % (
-            name, spec.get("type") or "any",
-            "必填" if name in required else "可选",
-            (" " + spec["description"]) if spec.get("description") else ""))
-    return "\n".join(lines)
-
-
-def build_tools_prompt(tools: list | None) -> str:
-    """把 tools 定义翻译成提示词片段（没有工具时返回空串）。
-
-    同时兼容 Chat Completions 的 `{"type":"function","function":{...}}`
-    和 Responses API 的 `{"type":"function","name":...,"parameters":...}`。
-    """
-    if not tools:
-        return ""
-    items = []
-    for t in tools:
-        if not isinstance(t, dict):
-            continue
-        fn = t.get("function") if isinstance(t.get("function"), dict) else t
-        if not fn.get("name"):
-            continue
-        desc = fn.get("description") or ""
-        items.append("%d. %s%s\n   参数：\n%s" % (
-            len(items) + 1, fn["name"], (" — " + desc) if desc else "",
-            _describe_params(fn.get("parameters"))))
-    if not items:
-        return ""
-    return _TOOL_PROTOCOL_HEAD + "\n".join(items) + "\n"
-
-
-_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
-
-
-def _as_tool_calls(obj) -> list[dict] | None:
-    """把解析出的 JSON 转成 OpenAI tool_calls；不像工具调用就返回 None。"""
-    raw = obj if isinstance(obj, list) else [obj]
-    if not raw:
-        return None
-    out = []
-    for item in raw:
-        if not isinstance(item, dict):
-            return None
-        name = item.get("tool") or item.get("name") or item.get("function")
-        if not isinstance(name, str) or not name:
-            return None
-        args = item.get("arguments")
-        if args is None:
-            args = item.get("parameters") or item.get("args") or {}
-        if not isinstance(args, str):
-            args = json.dumps(args, ensure_ascii=False)
-        out.append({"id": "call_" + uuid.uuid4().hex[:20], "type": "function",
-                    "function": {"name": name, "arguments": args}})
-    return out or None
-
-
-def parse_tool_calls(text: str) -> tuple[list[dict] | None, str]:
-    """从模型输出里抽出工具调用。
-
-    返回 (tool_calls, 剩余文本)；抽不到就返回 (None, 原文)。
-    支持多种形态：
-    1) ```json ... ``` 代码块；
-    2) 裸 JSON（或带有前导 json/JSON 关键字）；
-    3) 文本中内嵌的完整 JSON 对象或数组。
-    """
-    if not text:
-        return None, text
-    for m in reversed(list(_FENCE_RE.finditer(text))):
-        try:
-            calls = _as_tool_calls(json.loads(m.group(1).strip()))
-        except Exception:
-            continue
-        if calls:
-            return calls, (text[:m.start()] + text[m.end():]).strip()
-
-    stripped = text.strip()
-    clean_stripped = re.sub(r"^(?:```)?(?:json|JSON)?\s*", "", stripped).rstrip("`").strip()
-    if clean_stripped.startswith(("{", "[")):
-        try:
-            calls = _as_tool_calls(json.loads(clean_stripped))
-            if calls:
-                return calls, ""
-        except Exception:
-            pass
-
-    m_json = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
-    if m_json:
-        try:
-            calls = _as_tool_calls(json.loads(m_json.group(1).strip()))
-            if calls:
-                rest = (text[:m_json.start()] + text[m_json.end():]).strip()
-                if re.sub(r"^(?:```)?(?:json|JSON)?\s*", "", rest).strip("`").strip() == "":
-                    rest = ""
-                return calls, rest
-        except Exception:
-            pass
-
-    return None, text
-
+# 纯函数在 affinity.py：build_tools_prompt / parse_tool_calls / tool_names /
+# tool_marker_present。请求带 tools 时默认注入协议（CFG.tool_protocol，
+# env MUSE2API_TOOL_PROTOCOL=0 可关），模型输出的 JSON 指令解析回
+# OpenAI tool_calls；tool_choice=none 不注入，required/指定函数强制调用。
 
 # Muse Video 2：单段 4–30 秒，6 种画幅（官方 2026-12-16）
 VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS = 4, 30
@@ -2458,10 +2337,10 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
     if not prompt:
         raise HTTPException(400, "messages 为空")
 
-    # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
-    # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
+    # 工具调用协议：带 tools 默认注入（详见 config.py tool_protocol 注释）。
     session_key = _session_key(http_request, req)
-    tool_note = build_tools_prompt(req.tools) if CFG.tool_protocol else ""
+    tool_note = (build_tools_prompt(req.tools, req.tool_choice)
+                 if CFG.tool_protocol else "")
     if tool_note and not session_key:
         # 放在末尾：开头是 agent 自己的 system 提示，夹在中间容易被忽略；
         # 紧贴用户消息之前，模型对末尾指令的遵守度明显更高。
@@ -2518,6 +2397,9 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
                             yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                     yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
                 else:
+                    # 带 tools 时先缓冲：出现工具标记（代码块/JSON 指令）就
+                    # 缓冲到结束再解析，保证"简短文字+```json 调用```"能
+                    # 解析出 tool_calls 且正文不重复；长文本无标记才转直发。
                     buf, mode = "", None
                     for chunk in stream_gen:
                         if mode == "text":
@@ -2525,20 +2407,17 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
                                 yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                             continue
                         buf += chunk
-                        if mode is None:
-                            head = buf.lstrip()
-                            if len(head) >= 2:
-                                if head[0] in "{[" or head.startswith("```"):
-                                    mode = "maybe_tool"
-                                else:
-                                    mode = "text"
-                                    for piece in _pace_text(buf):
-                                        yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
-                                    buf = ""
+                        if mode is None and tool_marker_present(buf):
+                            mode = "maybe_tool"
+                        elif mode is None and len(buf) > 800:
+                            mode = "text"
+                            for piece in _pace_text(buf):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                            buf = ""
                     if mode == "text":
                         yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
                     else:
-                        calls, rest = parse_tool_calls(buf)
+                        calls, rest = parse_tool_calls(buf, tool_names(req.tools))
                         if calls:
                             if rest:
                                 for piece in _pace_text(rest):
@@ -2594,7 +2473,7 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
     if response is not None:
         response.headers.update(_usage_headers())
     if tool_note:
-        calls, rest = parse_tool_calls(text)
+        calls, rest = parse_tool_calls(text, tool_names(req.tools))
         if calls:
             return {"id": cid, "object": "chat.completion", "created": created,
                     "model": model,
@@ -2651,8 +2530,8 @@ def _sse_event(event: str, data: dict) -> str:
 async def responses_api(req: ResponsesRequest, http_request: Request, response: Response = None, _=Depends(auth)):
     """OpenAI Responses API —— 新版 Codex 默认走这个端点。
 
-    只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
-    muse.ai 不会返回结构化的 tool_calls，关于工具调用的边界见 README。
+    文本进 → 文本出（含流式事件）；带 tools 时注入工具协议并把模型
+    输出的 JSON 指令解析为 function_call 输出项（与 chat 端点一致）。
     """
     messages = _responses_messages(req)
     prompt = build_chat_prompt(messages)
@@ -2666,6 +2545,10 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
     session_key = _session_key(http_request, req)
+    tool_note = (build_tools_prompt(req.tools, req.tool_choice)
+                 if CFG.tool_protocol else "")
+    if tool_note and not session_key:
+        prompt = prompt + "\n\n" + tool_note
     if session_key:
         acc_id, cookies, expires = None, {}, None
     else:
@@ -2678,15 +2561,24 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
     mid = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
 
-    def envelope(status: str, text: str = "") -> dict:
+    def call_items(calls) -> list[dict]:
+        return [{"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:24],
+                 "call_id": c["id"], "name": c["function"]["name"],
+                 "arguments": c["function"]["arguments"], "status": "completed"}
+                for c in (calls or [])]
+
+    def envelope(status: str, text: str = "", calls=None) -> dict:
         done = status == "completed"
         u = _chat_usage(prompt, text) if done else _ZERO_USAGE
+        output = []
+        if text or not calls:
+            output.append({"type": "message", "id": mid, "role": "assistant",
+                           "status": "completed" if done else "in_progress",
+                           "content": ([{"type": "output_text", "text": text,
+                                         "annotations": []}] if text else [])})
+        output.extend(call_items(calls))
         return {"id": rid, "object": "response", "created_at": created,
-                "status": status, "model": model,
-                "output": [{"type": "message", "id": mid, "role": "assistant",
-                            "status": "completed" if done else "in_progress",
-                            "content": ([{"type": "output_text", "text": text,
-                                          "annotations": []}] if text else [])}],
+                "status": status, "model": model, "output": output,
                 "usage": {"input_tokens": u["prompt_tokens"],
                           "output_tokens": u["completion_tokens"],
                           "total_tokens": u["total_tokens"]}}
@@ -2706,27 +2598,66 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
                     "output_index": 0, "content_index": 0,
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
-                full = ""
+                full, buf, mode = "", "", None
                 for chunk in safe_chat_stream(
                         cookies, prompt, expires, timeout, account_id=acc_id,
                         reference_images=images, session_key=session_key,
-                        session_messages=_normalized_chat_messages(messages)):
+                        session_messages=_normalized_chat_messages(messages),
+                        prompt_suffix=tool_note if session_key else ""):
                     full += chunk
-                    yield _sse_event("response.output_text.delta", {
-                        "type": "response.output_text.delta", "item_id": mid,
-                        "output_index": 0, "content_index": 0, "delta": chunk})
+                    if not tool_note or mode == "text":
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": 0, "content_index": 0, "delta": chunk})
+                        continue
+                    buf += chunk
+                    if mode is None and tool_marker_present(buf):
+                        mode = "maybe_tool"
+                    elif mode is None and len(buf) > 800:
+                        mode = "text"
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": 0, "content_index": 0, "delta": buf})
+                        buf = ""
+                calls, text = (None, full)
+                if tool_note and mode != "text":
+                    calls, text = parse_tool_calls(buf, tool_names(req.tools))
+                    if text:
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": 0, "content_index": 0, "delta": text})
                 yield _sse_event("response.output_text.done", {
                     "type": "response.output_text.done", "item_id": mid,
-                    "output_index": 0, "content_index": 0, "text": full})
+                    "output_index": 0, "content_index": 0, "text": text})
+                yield _sse_event("response.content_part.done", {
+                    "type": "response.content_part.done", "item_id": mid,
+                    "output_index": 0, "content_index": 0,
+                    "part": {"type": "output_text", "text": text,
+                             "annotations": []}})
                 yield _sse_event("response.output_item.done", {
                     "type": "response.output_item.done", "output_index": 0,
                     "item": {"id": mid, "type": "message", "role": "assistant",
                              "status": "completed",
-                             "content": [{"type": "output_text", "text": full,
+                             "content": [{"type": "output_text", "text": text,
                                           "annotations": []}]}})
+                for idx, item in enumerate(call_items(calls), start=1):
+                    yield _sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": idx,
+                        "item": {**item, "arguments": "", "status": "in_progress"}})
+                    yield _sse_event("response.function_call_arguments.delta", {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item["id"], "output_index": idx,
+                        "delta": item["arguments"]})
+                    yield _sse_event("response.function_call_arguments.done", {
+                        "type": "response.function_call_arguments.done",
+                        "item_id": item["id"], "output_index": idx,
+                        "arguments": item["arguments"]})
+                    yield _sse_event("response.output_item.done", {
+                        "type": "response.output_item.done", "output_index": idx,
+                        "item": item})
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
-                    "response": envelope("completed", full)})
+                    "response": envelope("completed", text, calls)})
             except Exception as exc:  # noqa: BLE001
                 log.warning("responses 流式失败: %s", exc)
                 yield _sse_event("response.failed", {
@@ -2739,7 +2670,8 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
             reference_images=images, session_key=session_key,
-            session_messages=_normalized_chat_messages(messages)))
+            session_messages=_normalized_chat_messages(messages),
+            prompt_suffix=tool_note if session_key else ""))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2750,6 +2682,10 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
 
     if response is not None:
         response.headers.update(_usage_headers())
+    if tool_note:
+        calls, rest = parse_tool_calls(text, tool_names(req.tools))
+        if calls:
+            return envelope("completed", rest, calls)
     return envelope("completed", text)
 
 

@@ -115,13 +115,15 @@ class Config:
     ref_image_private_fetch: bool = field(
         default_factory=lambda: _env("MUSE2API_REF_IMAGE_PRIVATE_FETCH", "0").strip() == "1")
 
-    # 工具调用（function calling）协议适配开关，**默认关闭**。
-    # 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"（原话：「我不会按这种 JSON
-    # 格式输出'伪工具调用'」），强行注入协议反而会污染正常回答。
-    # 所以默认只做「参数兼容」（客户端传 tools 不会 422），不注入、不解析。
-    # 若目标模型行为有变，可设 MUSE2API_TOOL_PROTOCOL=1 打开这层适配再试。
+    # 工具调用（function calling）协议适配开关，**默认开启**（仅请求带
+    # tools 时生效，无 tools 的普通对话不受影响）。
+    # 旧版默认关的理由是实测 muse.ai 助手会拒绝输出"伪工具调用"；但
+    # Toonflow 这类文本 Agent 靠 tool_calls 推进，拿不到就循环重试同一轮、
+    # 内容重复。不注入等于确定失败，注入并改写框架（外部宿主指令通道、
+    # JSON 是给宿主执行的指令数据）至少有机会拿到结构化调用。
+    # 若实测仍被拒绝或污染回答，设 MUSE2API_TOOL_PROTOCOL=0 关闭。
     tool_protocol: bool = field(
-        default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "0").strip() != "0")
+        default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "1").strip() != "0")
 
     # 用量估算（默认关闭）。muse.ai 网页不返回 token 数，所以 usage 默认全是 0。
     # 设 MUSE2API_ESTIMATE_USAGE=1 后，对话类接口（/v1/chat/completions、/v1/responses、/v1/messages）

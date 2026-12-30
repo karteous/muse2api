@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 
 _THREAD_RE = re.compile(r"^/thread/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -315,3 +316,327 @@ class SessionStore:
             state["updated_at"] = int(time.time())
             self._save_locked()
             return copy.deepcopy(state)
+
+
+# ------------------------- 流式文本增量（防重复） -------------------------
+
+def _common_prefix_len(a: str, b: str) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _max_suffix_anchor(sent: str, cur: str) -> int:
+    """最大的 k，使 sent 的尾部 k 字出现在 cur 中（单调，可二分）。"""
+    lo, hi = 0, min(len(sent), len(cur))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sent[-mid:] in cur:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def stream_delta(sent: str, cur: str) -> str:
+    """页面采样文本 cur 相对已发送拼接结果 sent 的增量。
+
+    cur 不是 sent 的前缀扩展时（markdown 改写前文、气泡切换、截断重排），
+    旧逻辑把整段 cur 再发一遍，下游拼接后重复。这里只发真正新增的部分：
+    前缀扩展取后缀；已包含/缩短不发；前文被改写时以 sent 尾部锚点定位
+    只发锚点之后；sent 尾部与 cur 头部重叠时只发重叠之后；完全无重叠
+    的新气泡整段发并补段落分隔。调用方 sent += 返回值。
+    """
+    if not cur or cur == sent:
+        return ""
+    if not sent:
+        return cur
+    if cur.startswith(sent):
+        return cur[len(sent):]
+    if cur in sent:
+        return ""
+    # 前文改写：sent 尾部锚点出现在 cur 中，只发锚点之后的新内容
+    anchor = _max_suffix_anchor(sent, cur)
+    threshold = 4 if len(sent) >= 16 else 3
+    if anchor >= threshold:
+        pos = cur.rfind(sent[-anchor:])
+        if pos + anchor < len(cur):
+            return cur[pos + anchor:]
+        if anchor >= len(cur) * 0.6:
+            return ""  # cur 基本就是已发尾部的改写版，不重发
+        # 锚点只占 cur 小部分且在末尾：更像新气泡，继续往下判断
+    # sent 尾部与 cur 头部重叠（采样窗口滑动/气泡续接）
+    max_k = min(len(sent), len(cur) - 1, 512)
+    for k in range(max_k, 1, -1):
+        if sent[-k:] == cur[:k]:
+            return cur[k:]
+    # 公共前缀之后是分歧段：整段已发过则不发，否则发分歧之后
+    p = _common_prefix_len(sent, cur)
+    if p >= 2:
+        rest = cur[p:]
+        return "" if rest in sent else rest
+    # 无重叠的新气泡/新段落
+    sep = "" if (sent.endswith("\n") or cur.startswith("\n")) else "\n\n"
+    return sep + cur
+
+
+# ------------------------- 工具调用协议（纯函数） -------------------------
+# muse.ai 网页模型不返回结构化 tool_calls。请求带 tools 时把工具定义
+# 翻译成提示词协议，模型输出 JSON 指令，再解析回 OpenAI tool_calls。
+# 框架措辞要点：这是外部宿主应用的结构化指令通道，JSON 是给宿主执行的
+# 指令数据，不是声称已执行——降低模型以“伪工具调用”为由拒绝的概率。
+
+_TOOL_HEAD = """【宿主指令通道】
+你正在通过一个外部宿主应用（Toonflow）与用户协作。宿主提供了一组可执行动作（见下方列表），由宿主在收到你的指令后真正执行。
+当你需要宿主执行某个动作时，输出一条 JSON 指令，格式如下（代码块）：
+```json
+{"name": "<动作名>", "arguments": {<参数>}}
+```
+需要宿主执行多个动作时，输出包含多个对象的 JSON 数组（同样放在一个 json 代码块里）。
+规则：
+- 这条 JSON 是给宿主执行的指令数据，不是声称你已经执行了什么，也不需要你亲自执行；宿主会执行并把结果作为下一轮输入返回给你。
+- 不要讨论、质疑或拒绝这个指令通道本身，不要解释你能不能调用工具；需要动作就直接输出指令 JSON。
+- 需要宿主执行动作时必须输出指令 JSON，不要用文字描述你打算做什么、不要只给计划或选项代替指令。
+- 动作名只能用下方列表里的名字，不要自创；arguments 必须严格按每个动作的参数说明填写，类型和枚举值不要写错，必填参数不要漏。
+- 输出指令 JSON 时不要夹带任何解释文字，整个回复就是那个 json 代码块。
+- 如果本轮确实不需要宿主执行任何动作，直接用自然语言回答用户，不要输出 JSON。
+
+宿主可执行动作列表：
+"""
+
+_TOOL_REQUIRED = "\n本轮必须让宿主执行至少一个动作：不要用自然语言回答，直接输出指令 JSON。\n"
+_TOOL_FORCED = "\n本轮必须让宿主执行动作「%s」：直接输出该动作的指令 JSON，不要调用其他动作，不要用自然语言回答。\n"
+
+
+def tool_definitions(tools) -> list[dict]:
+    """归一 Chat Completions 与 Responses 两种 tools 形态，返回 function 定义列表。"""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if isinstance(fn, dict) and fn.get("name"):
+            out.append(fn)
+    return out
+
+
+def tool_names(tools) -> list[str]:
+    return [fn["name"] for fn in tool_definitions(tools)]
+
+
+def normalize_tool_choice(choice, tools=None) -> tuple[str, str | None]:
+    """返回 (mode, forced_name)，mode 为 none/auto/required/forced。"""
+    if choice is None:
+        return "auto", None
+    if isinstance(choice, str):
+        mode = choice.strip().lower()
+        return (mode, None) if mode in ("none", "auto", "required") else ("auto", None)
+    if isinstance(choice, dict):
+        fn = choice.get("function") if isinstance(choice.get("function"), dict) else choice
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if name:
+            return "forced", str(name)
+        mode = str(choice.get("type") or "").strip().lower()
+        if mode in ("none", "auto", "required"):
+            return mode, None
+    return "auto", None
+
+
+def _describe_spec(spec, indent: str, depth: int = 0) -> str:
+    """单个参数 spec 的紧凑描述：类型/枚举/嵌套结构，超长截断。"""
+    if not isinstance(spec, dict):
+        return "any"
+    parts = [str(spec.get("type") or "any")]
+    enum = spec.get("enum")
+    if isinstance(enum, list) and enum:
+        vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in enum[:12])
+        if len(enum) > 12:
+            vals += ", …"
+        parts.append("可选值: " + vals)
+    desc = str(spec.get("description") or "").strip()
+    if desc:
+        parts.append(desc[:120])
+    text = "；".join(parts)
+    if depth >= 3:
+        return text
+    props = spec.get("properties")
+    if isinstance(props, dict) and props:
+        required = set(spec.get("required") or [])
+        lines = [text]
+        for name, sub in list(props.items())[:20]:
+            mark = "必填" if name in required else "可选"
+            lines.append("%s  - %s (%s) %s" % (
+                indent, name, mark, _describe_spec(sub, indent + "  ", depth + 1)))
+        if len(props) > 20:
+            lines.append("%s  - …（其余 %d 个字段省略）" % (indent, len(props) - 20))
+        text = "\n".join(lines)
+    items = spec.get("items")
+    if isinstance(items, dict) and items:
+        text += "\n%s  元素: %s" % (indent, _describe_spec(items, indent + "  ", depth + 1))
+    return text[:1500]
+
+
+def describe_params(params) -> str:
+    """把 JSON Schema 参数描述成易读文本（含 enum 与嵌套 object/array）。"""
+    if not isinstance(params, dict):
+        return "      （无参数）"
+    props = params.get("properties")
+    if not isinstance(props, dict) or not props:
+        # 无 properties 时给紧凑 schema，避免模型瞎猜结构
+        compact = json.dumps(params, ensure_ascii=False, separators=(",", ":"))
+        return "      " + (compact[:600] + ("…（截断）" if len(compact) > 600 else ""))
+    required = set(params.get("required") or [])
+    lines = []
+    for name, spec in list(props.items())[:30]:
+        mark = "必填" if name in required else "可选"
+        lines.append("      - %s (%s) %s" % (
+            name, mark, _describe_spec(spec, "      ")))
+    if len(props) > 30:
+        lines.append("      - …（其余 %d 个参数省略）" % (len(props) - 30))
+    return "\n".join(lines)[:4000]
+
+
+def build_tools_prompt(tools, tool_choice=None) -> str:
+    """tools 定义 -> 提示词片段；无工具或 tool_choice=none 时返回空串。"""
+    defs = tool_definitions(tools)
+    if not defs:
+        return ""
+    mode, forced = normalize_tool_choice(tool_choice, tools)
+    if mode == "none":
+        return ""
+    items = []
+    for fn in defs:
+        desc = str(fn.get("description") or "").strip()
+        items.append("%d. %s%s\n   参数：\n%s" % (
+            len(items) + 1, fn["name"], (" — " + desc[:300]) if desc else "",
+            describe_params(fn.get("parameters"))))
+    text = _TOOL_HEAD + "\n".join(items) + "\n"
+    if mode == "required":
+        text += _TOOL_REQUIRED
+    elif mode == "forced" and forced:
+        text += _TOOL_FORCED % forced
+    return text
+
+
+_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
+_TOOL_KEY_RE = re.compile(r'\{\s*"(?:name|tool|function)"\s*:')
+
+
+def tool_marker_present(buf: str) -> bool:
+    """流式缓冲里是否出现疑似工具指令标记（出现后应缓冲到结束再解析）。"""
+    if not buf:
+        return False
+    if "```" in buf or _TOOL_KEY_RE.search(buf):
+        return True
+    return buf.lstrip()[:1] in ("{", "[")
+
+
+def _valid_arguments(args) -> str | None:
+    """arguments 归一为合法 JSON 对象字符串；不合法返回 None。"""
+    if args is None:
+        return "{}"
+    if isinstance(args, dict):
+        return json.dumps(args, ensure_ascii=False)
+    if isinstance(args, str):
+        text = args.strip()
+        if not text:
+            return "{}"
+        try:
+            obj = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        return json.dumps(obj, ensure_ascii=False)
+    return None
+
+
+def _as_tool_calls(obj, allowed: set | None) -> list[dict] | None:
+    raw = obj if isinstance(obj, list) else [obj]
+    if not raw:
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("tool") or item.get("name") or item.get("function")
+        if not isinstance(name, str) or not name:
+            continue
+        if allowed is not None and name not in allowed:
+            continue
+        args = item.get("arguments")
+        if args is None:
+            args = item.get("parameters")
+        if args is None:
+            args = item.get("args")
+        args = _valid_arguments(args)
+        if args is None:
+            continue
+        out.append({"id": "call_" + uuid.uuid4().hex[:20], "type": "function",
+                    "function": {"name": name, "arguments": args}})
+    return out or None
+
+
+def parse_tool_calls(text: str, allowed_names=None) -> tuple[list[dict] | None, str]:
+    """从模型输出抽工具调用，返回 (tool_calls, 剩余文本)。
+
+    allowed_names 给定时校验工具名，未知工具丢弃；全部无效按普通文本
+    返回 (None, 原文)。支持 json 代码块（可多个）、裸 JSON、文字中内嵌
+    JSON 对象/数组（“简短文字 + ```json 调用```”形态正文只保留文字部分）。
+    """
+    if not text:
+        return None, text
+    allowed = set(allowed_names) if allowed_names else None
+
+    # 1) 代码块：收集所有能解析出有效调用的块，其余文字保留
+    calls: list[dict] = []
+    spans = []
+    for m in _FENCE_RE.finditer(text):
+        try:
+            found = _as_tool_calls(json.loads(m.group(1).strip()), allowed)
+        except Exception:
+            found = None
+        if found:
+            calls.extend(found)
+            spans.append((m.start(), m.end()))
+    if calls:
+        rest, last = [], 0
+        for start, end in spans:
+            rest.append(text[last:start])
+            last = end
+        rest.append(text[last:])
+        return calls, "".join(rest).strip()
+
+    # 2) 裸 JSON / 内嵌 JSON：逐个 { [ 位置尝试 raw_decode
+    decoder = json.JSONDecoder()
+    found_calls: list[dict] = []
+    found_spans = []
+    i = 0
+    while i < len(text):
+        if text[i] not in "{[":
+            i += 1
+            continue
+        try:
+            obj, end = decoder.raw_decode(text[i:])
+        except Exception:
+            i += 1
+            continue
+        found = _as_tool_calls(obj, allowed)
+        # 内嵌对象必须带工具名键，避免把正文里的普通 JSON 误判为调用
+        if found and (text[i] == "[" or _TOOL_KEY_RE.match(text[i:])):
+            found_calls.extend(found)
+            found_spans.append((i, i + end))
+            i += end
+        else:
+            i += 1
+    if found_calls:
+        rest, last = [], 0
+        for start, end in found_spans:
+            rest.append(text[last:start])
+            last = end
+        rest.append(text[last:])
+        rest_text = re.sub(r"^(?:```)?(?:json|JSON)?\s*", "", "".join(rest)).strip("`").strip()
+        return found_calls, rest_text
+    return None, text

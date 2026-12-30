@@ -33,6 +33,7 @@ import time
 import uuid
 import unicodedata
 
+from affinity import stream_delta
 from cdp import CDP, http_json
 from proxy import HTTPProxyRelay, request_proxy_context
 
@@ -2520,9 +2521,9 @@ class MuseEngine:
                         raise MuseDeliveryError("云端 VM 连接超时 (Still sending)")
                 continue
 
-            delta = cur[len(sent):] if cur.startswith(sent) else cur
+            delta = stream_delta(sent, cur)
             if delta:
-                sent = cur
+                sent += delta
                 yield delta
                 last = cur
                 got_first = True
@@ -2541,9 +2542,9 @@ class MuseEngine:
                 continue
 
             if cur != last:
-                delta = cur[len(sent):] if cur.startswith(sent) else cur
+                delta = stream_delta(sent, cur)
                 if delta:
-                    sent = cur
+                    sent += delta
                     yield delta
                 last, stable = cur, 0
             else:
