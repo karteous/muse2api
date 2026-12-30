@@ -67,6 +67,7 @@ from store import (
     min_expiry,
     needs_one_tap_renewal,
 )
+from affinity import SessionStore, build_handoff, incremental_messages, resolve_session_key
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -282,6 +283,36 @@ class AccountPoolManager:
 
 GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
+# 会话亲和状态：data/sessions.json（X-Session-Id -> 账号/thread/transcript）
+SESSIONS = SessionStore(os.path.join(CFG.data_dir, "sessions.json"))
+
+
+def _session_key(http_request, req=None) -> str | None:
+    headers = getattr(http_request, "headers", None) if http_request is not None else None
+    return resolve_session_key(headers, req)
+
+
+def _normalized_chat_messages(messages) -> list[dict]:
+    out = []
+    for m in messages or []:
+        role = (getattr(m, "role", "") or "").strip().lower() or "user"
+        text = _content_text(getattr(m, "content", None)).strip()
+        if role == "tool":
+            role, text = "user", ("【工具执行结果】\n" + text if text else text)
+        if not text and role == "assistant" and getattr(m, "tool_calls", None):
+            text = "【请求调用工具】" + json.dumps(m.tool_calls, ensure_ascii=False)[:600]
+        if text:
+            out.append({"role": role, "content": text})
+    return out
+
+
+def _delta_prompt(delta: list[dict], full_prompt: str) -> str:
+    if not delta:
+        # 历史与已存完全一致（重试）：重发最后一条用户消息
+        return full_prompt
+    msgs = [ChatMessage(role=d["role"], content=d["content"]) for d in delta]
+    return build_chat_prompt(msgs) or full_prompt
+
 IMAGE_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -505,9 +536,16 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     reference_images: list[str] | None = None):
-    """Acquire a generation slot before the account lease; release both after cleanup."""
-    import queue
+                     reference_images: list[str] | None = None,
+                     session_key: str | None = None,
+                     session_messages: list[dict] | None = None,
+                     prompt_suffix: str = ""):
+    """Acquire a generation slot before the account lease; release both after cleanup.
+
+    带 session_key 时：同 session 串行、硬绑已存账号并复用同一 thread，
+    只发送增量消息；额度耗尽/账号失效时带交接包迁移到新账号的新对话。
+    无 session_key 时保持原有轮转重试行为。
+    """
     q = queue.Queue(maxsize=100)
     stop_event = threading.Event()
 
@@ -518,12 +556,25 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         last_exc = None
         leased_id = None
         slot_acquired = False
+        session_ctx = SESSIONS.locked(session_key) if session_key else None
         try:
+            if session_ctx is not None:
+                session_ctx.__enter__()
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
                 q.put(("error", MuseGenerationError("等待对话并发槽位超时")))
                 return
-            for attempt in range(2):
+            state = SESSIONS.get(session_key) if session_key else None
+            rotation = bool(state and SESSIONS.needs_rotation(state))
+            migrated = False
+            tried_ids: set[str] = set()
+            if state and state.get("account_id"):
+                cur_id = state["account_id"]
+                acc0 = store.get_account(cur_id)
+                if acc0:
+                    cur_cookies, cur_exp = acc0["cookies"], acc0.get("cookies_exp")
+            max_attempts = 4 if session_key else 2
+            for attempt in range(max_attempts):
                 if stop_event.is_set():
                     return
                 if attempt > 0:
@@ -531,27 +582,74 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
                     try:
-                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
+                        alt = ACCOUNT_POOL.acquire(
+                            rotate=True, force_rotate=True, timeout=timeout,
+                            extra_exclude=tried_ids or None)
                     except Exception:
                         break
                     if not alt or alt["id"] == cur_id:
                         if alt:
                             leased_id = alt["id"]
                         break
+                    if cur_id:
+                        tried_ids.add(cur_id)
                     cur_id = alt["id"]
                     leased_id = cur_id
                     cur_cookies = alt["cookies"]
                     cur_exp = alt.get("cookies_exp")
-                    log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
+                    migrated = bool(session_key)
+                    log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...",
+                             alt.get("label"), cur_id)
                 elif cur_id:
-                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
+                    try:
+                        ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
+                    except (MuseAuthError, MuseQuotaExhaustedError) as exc:
+                        if not session_key:
+                            raise
+                        # 已绑账号失效/冷却：直接迁移，不先试它
+                        last_exc = exc
+                        tried_ids.add(cur_id)
+                        continue
                     leased_id = cur_id
+                elif session_key:
+                    acc = ACCOUNT_POOL.acquire(rotate=True, timeout=timeout)
+                    cur_id = leased_id = acc["id"]
+                    cur_cookies, cur_exp = acc["cookies"], acc.get("cookies_exp")
 
+                # 本轮实际发送的 prompt / thread
+                thread_path = None
+                force_new = False
+                new_thread = False
+                send_prompt = prompt
+                if session_key:
+                    if migrated or rotation or (state and state.get("transcript")
+                                                and not state.get("thread_path")):
+                        delta, is_prefix = incremental_messages(state, session_messages or [])
+                        current = _delta_prompt(delta, prompt) if is_prefix else prompt
+                        send_prompt = build_handoff(
+                            state, current,
+                            reason="额度迁移" if migrated else "对话轮换")
+                        force_new = new_thread = True
+                    elif state and state.get("thread_path"):
+                        thread_path = state["thread_path"]
+                        delta, is_prefix = incremental_messages(state, session_messages or [])
+                        send_prompt = _delta_prompt(delta, prompt) if is_prefix else prompt
+                        if not is_prefix:
+                            # 历史被改过：旧 thread 里对不上，开新对话带交接包
+                            send_prompt = build_handoff(state, prompt, reason="历史变更重开")
+                            thread_path, force_new, new_thread = None, True, True
+                    else:
+                        force_new = new_thread = True
+                    if prompt_suffix:
+                        send_prompt = send_prompt + chr(10) + chr(10) + prompt_suffix
+                captured: dict = {}
                 yielded = False
+                chunks: list[str] = []
                 try:
                     if cur_id:
                         _bind_account_proxy(store.get_account(cur_id) or {})
-                        refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
+                        refreshed = _renew_and_persist(cur_id, wake_vm=True,
+                                                       force=(attempt > 0))
                         if refreshed:
                             cur_cookies = refreshed["cookies"]
                             cur_exp = refreshed.get("cookies_exp")
@@ -559,32 +657,52 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         return
                     engine.start()
                     for chunk in engine.chat_stream(
-                        cur_cookies, prompt, cur_exp, timeout,
+                        cur_cookies, send_prompt, cur_exp, timeout,
                         account_id=cur_id, stop_event=stop_event,
-                        reference_images=reference_images
+                        reference_images=reference_images,
+                        thread_path=thread_path, force_new_thread=force_new,
+                        on_thread=lambda path: captured.__setitem__("path", path),
                     ):
                         yielded = True
+                        chunks.append(chunk)
                         q.put(("data", chunk))
                         if stop_event.is_set():
                             return
                     if cur_id:
                         store.mark(cur_id, True, "")
                         _sync_cookies(cur_id)
+                    if session_key:
+                        SESSIONS.record_chat(
+                            session_key, session_messages or [], "".join(chunks),
+                            cur_id, captured.get("path"),
+                            new_thread=new_thread, migrated=migrated)
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
                     if cur_id:
                         store.mark(cur_id, False, str(exc))
+                        tried_ids.add(cur_id)
                     engine.close_current_page()
                     if yielded:
                         break
+                    if session_key:
+                        continue  # 账号失效 -> 迁移
+                except MuseQuotaExhaustedError as exc:
+                    last_exc = exc
+                    if cur_id:
+                        tried_ids.add(cur_id)
+                    engine.close_current_page()
+                    if yielded or not session_key:
+                        break
+                    continue  # 额度耗尽 -> 带交接包迁移
                 except Exception as exc:
                     last_exc = exc
                     try:
                         engine.reset_thread()
                     except Exception:
                         pass
-                    if yielded:
+                    if yielded or session_key:
+                        # 会话模式下普通失败不偷偷换号，避免记忆断裂
                         break
             if last_exc is not None:
                 q.put(("error", last_exc))
@@ -603,6 +721,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 finally:
                     if slot_acquired:
                         GEN_LOCK.release()
+                    if session_ctx is not None:
+                        session_ctx.__exit__(None, None, None)
                     q.put(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
@@ -636,6 +756,11 @@ class ImageRequest(BaseModel):
     files: list | None = None
     reference_image: str | None = None
     async_: bool = Field(False, alias="async")
+    # 会话亲和标识（可选；header X-Session-Id 优先）
+    user: str | None = None
+    session_key: str | None = None
+    session_id: str | None = None
+    prompt_cache_key: str | None = None
 
 
 class VideoRequest(BaseModel):
@@ -657,6 +782,11 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    # 会话亲和标识（可选；header X-Session-Id 优先）
+    user: str | None = None
+    session_key: str | None = None
+    session_id: str | None = None
+    prompt_cache_key: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -685,6 +815,11 @@ class ChatRequest(BaseModel):
     tool_choice: object | None = None
     response_format: object | None = None
     stream_options: object | None = None
+    # 会话亲和标识（可选；header X-Session-Id 优先）
+    user: str | None = None
+    session_key: str | None = None
+    session_id: str | None = None
+    prompt_cache_key: str | None = None
 
 
 class ResponsesRequest(BaseModel):
@@ -697,6 +832,11 @@ class ResponsesRequest(BaseModel):
     timeout: int | None = None
     tools: list | None = None
     store: bool | None = None
+    # 会话亲和标识（可选；header X-Session-Id 优先）
+    user: str | None = None
+    session_key: str | None = None
+    session_id: str | None = None
+    prompt_cache_key: str | None = None
 
 
 class AccountProxy(BaseModel):
@@ -1447,7 +1587,29 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    session_key: str | None = None,
+                    session_prompt: str | None = None) -> tuple[dict, str | None]:
+    if session_key:
+        # 同 session 串行（先拿会话锁再拿并发槽，与文本链路顺序一致）；
+        # 绑定会话时不走双账号抢跑，避免另一个账号先出片破坏亲和。
+        with SESSIONS.locked(session_key):
+            return _run_generation_inner(
+                prompt, kind, timeout, account_id, on_progress, reference_image,
+                reference_images, on_acquired, on_account, on_queue, on_error,
+                session_key=session_key, session_prompt=session_prompt)
+    return _run_generation_inner(
+        prompt, kind, timeout, account_id, on_progress, reference_image,
+        reference_images, on_acquired, on_account, on_queue, on_error)
+
+
+def _run_generation_inner(prompt: str, kind: str, timeout: int,
+                    account_id: str | None = None, on_progress=None,
+                    reference_image: str | None = None,
+                    reference_images: list[str] | None = None,
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    session_key: str | None = None,
+                    session_prompt: str | None = None) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1457,7 +1619,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     _generation_callback(on_queue, queued)
     if not acquired:
         raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
-    if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
+    if (kind == "video" and not account_id and not session_key and VIDEO_HEDGE and _overload_recent()
             and _idle_account_count("video") >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
@@ -1468,7 +1630,9 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout,
+                                      session_key=session_key,
+                                      session_prompt=session_prompt)
     finally:
         GEN_LOCK.release()
 
@@ -1557,7 +1721,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+                    stop_event: threading.Event | None = None,
+                    session_key: str | None = None,
+                    session_prompt: str | None = None) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -1580,7 +1746,22 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
 
     tried_ids: set[str] = set()
     tried_proxies: set[str] = set()
-    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind)
+    session_state = SESSIONS.get(session_key) if session_key else None
+    rotation = bool(session_state and SESSIONS.needs_rotation(session_state))
+    migrated = False
+    bound_id = (session_state or {}).get("account_id") or account_id
+    try:
+        cur_acc = lease(account_id=bound_id, preferred_id=None, rotate=True, kind=kind)
+    except (MuseAuthError, MuseQuotaExhaustedError):
+        if not (session_key and bound_id):
+            raise
+        # 已绑账号冷却/失效：整段对话迁移到新账号
+        tried_ids.add(bound_id)
+        cur_acc = lease(rotate=True, force_rotate=True, kind=kind,
+                        extra_exclude=tried_ids)
+        migrated = True
+        log.info("【会话迁移】原账号 %s 不可用，整段对话迁移到账号 %s",
+                 bound_id, cur_acc["id"])
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
@@ -1596,14 +1777,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
-            region_hit = (not account_id) and _is_region_video_refusal(last_exc, kind)
-            delivery_hit = isinstance(last_exc, MuseDeliveryError)
+            auth_hit = isinstance(last_exc, MuseAuthError)
+            region_hit = (not account_id or bool(session_key)) and _is_region_video_refusal(last_exc, kind)
+            delivery_hit = isinstance(last_exc, MuseDeliveryError) and not session_key
+            if session_key and attempt > 0 and not (quota_hit or region_hit or auth_hit or busy):
+                break  # 会话模式普通失败不偷偷换号
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
                 busy_used += 1
                 attempt_limit += 1
-            if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
+            if (quota_hit or region_hit or (auth_hit and session_key)) and (not account_id or session_key) and quota_used < QUOTA_RETRIES:
                 quota_used += 1
                 attempt_limit += 1
             if delivery_hit and not account_id and delivery_used < DELIVERY_RETRIES:
@@ -1630,7 +1814,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                         raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
                 else:
                     time.sleep(BUSY_RETRY_DELAY)
-            if attempt > 0:
+            if attempt > 0 and session_key and busy:
+                pass  # 服务过载重试留在原账号原对话
+            elif attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
                     if not busy:
@@ -1647,6 +1833,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 cur_acc = alt
                 if not alt or (old_id and alt["id"] == old_id and not busy):
                     break
+                if session_key and old_id and alt["id"] != old_id:
+                    migrated = True
+                    log.info("【会话迁移】整段对话从账号 %s 迁移到账号 %s",
+                             old_id, alt["id"])
                 if quota_hit:
                     log.info("【额度换号】原账号 %s 已冷却，自动切换新账号 %s 继续生成", old_id, cur_acc["id"])
                 elif region_hit:
@@ -1673,7 +1863,26 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     engine_kwargs["reference_images"] = refs
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
-                res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
+                send_prompt = prompt
+                captured: dict = {}
+                new_thread = False
+                if session_key:
+                    if migrated or rotation or (session_state
+                                                and session_state.get("transcript")
+                                                and not session_state.get("thread_path")):
+                        send_prompt = build_handoff(
+                            session_state, prompt,
+                            reason="额度迁移" if migrated else "对话轮换")
+                        engine_kwargs["force_new_thread"] = True
+                        new_thread = True
+                    elif session_state and session_state.get("thread_path"):
+                        engine_kwargs["thread_path"] = session_state["thread_path"]
+                    else:
+                        engine_kwargs["force_new_thread"] = True
+                        new_thread = True
+                    engine_kwargs["on_thread"] = (
+                        lambda path: captured.__setitem__("path", path))
+                res = engine.generate(cur_acc["cookies"], send_prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
@@ -1681,6 +1890,13 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if kind == "video":
                     res["video_completed_at"] = store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])
+                if session_key:
+                    result_info = {"filename": res.get("filename"),
+                                   "url": media_url(res["filename"]) if res.get("filename") else None}
+                    SESSIONS.record_media(
+                        session_key, kind, session_prompt or prompt, result_info,
+                        cur_acc["id"], captured.get("path"),
+                        new_thread=new_thread, migrated=migrated)
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
                 if cancelled():
@@ -1826,7 +2042,8 @@ def _prepare_reference_images(images: list[str]) -> list[str]:
 
 
 def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
-                 idempotency_key: str | None = None):
+                 idempotency_key: str | None = None,
+                 session_key: str | None = None):
     """Opt-in polling avoids reverse-proxy timeouts; no generation is repeated by polling."""
     if idempotency_key and len(idempotency_key) > 256:
         raise HTTPException(400, "Idempotency-Key too long")
@@ -1865,6 +2082,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
             res, acc_id = _run_generation(
                 prompt, "image", req.timeout or CFG.image_timeout,
                 reference_images=reference_images,
+                session_key=session_key, session_prompt=req.prompt,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error)
@@ -1885,10 +2103,11 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
 
 
 @app.post("/v1/images/tasks")
-def create_image_task(req: ImageRequest,
+def create_image_task(req: ImageRequest, http_request: Request,
                       idempotency_key: str | None = Header(default=None), _=Depends(auth)):
     refs = _prepare_reference_images(_image_references(req))
-    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs, idempotency_key)
+    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs,
+                        idempotency_key, session_key=_session_key(http_request, req))
 
 
 @app.get("/v1/images/tasks/{task_id}")
@@ -1905,17 +2124,21 @@ def get_image_task(task_id: str, _=Depends(auth)):
 
 
 @app.post("/v1/images/generations")
-async def images_generations(req: ImageRequest, _=Depends(auth)):
+async def images_generations(req: ImageRequest, http_request: Request, _=Depends(auth)):
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
 
     prompt = build_image_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.image_timeout
+    session_key = _session_key(http_request, req)
     if req.async_:
-        return _queue_image(req, prompt, ref_images)
+        return _queue_image(req, prompt, ref_images, session_key=session_key)
     try:
         res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+            lambda: _run_generation(prompt, "image", timeout,
+                                    reference_images=ref_images,
+                                    session_key=session_key,
+                                    session_prompt=req.prompt))
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1935,11 +2158,14 @@ async def images_edits(request: Request, _=Depends(auth)):
     timeout = None
     ref_image_data: list[str] = []
     async_mode = False
+    session_fields: dict = {}
 
     if "multipart/form-data" in content_type:
         form = await request.form(
             max_files=MAX_REFERENCE_IMAGES, max_fields=20)
         async_mode = form.get("async", False)
+        session_fields = {k: form.get(k) for k in
+                          ("user", "session_key", "session_id", "prompt_cache_key")}
         prompt = form.get("prompt") or ""
         model = form.get("model") or "muse-image"
         size = form.get("size")
@@ -1979,6 +2205,8 @@ async def images_edits(request: Request, _=Depends(auth)):
     else:
         body = await request.json()
         async_mode = body.get("async", False)
+        session_fields = {k: body.get(k) for k in
+                          ("user", "session_key", "session_id", "prompt_cache_key")}
         prompt = body.get("prompt") or ""
         model = body.get("model") or "muse-image"
         size = body.get("size")
@@ -2003,18 +2231,23 @@ async def images_edits(request: Request, _=Depends(auth)):
         response_format=response_format,
         timeout=timeout,
         images=ref_image_data,
-        **{"async": async_mode}
+        **{"async": async_mode},
+        **{k: v for k, v in session_fields.items() if v},
     )
     ref_image_data = await asyncio.to_thread(
         _prepare_reference_images, ref_image_data)
     full_prompt = build_image_prompt(req_obj, _reference_kinds(ref_image_data))
     gen_timeout = timeout or CFG.image_timeout
+    session_key = _session_key(request, req_obj)
     if req_obj.async_:
-        return _queue_image(req_obj, full_prompt, ref_image_data)
+        return _queue_image(req_obj, full_prompt, ref_image_data,
+                            session_key=session_key)
     try:
         res, _acc = await asyncio.to_thread(
-            _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data)
+            lambda: _run_generation(full_prompt, "image", gen_timeout,
+                                    reference_images=ref_image_data,
+                                    session_key=session_key,
+                                    session_prompt=req_obj.prompt))
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -2026,7 +2259,7 @@ async def images_edits(request: Request, _=Depends(auth)):
 # ------------------------- 生视频（异步任务） -------------------------
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
-async def create_video(req: VideoRequest, _=Depends(auth)):
+async def create_video(req: VideoRequest, http_request: Request, _=Depends(auth)):
     live_video_accounts = [
         a for a in store.accounts
         if a.get("enabled", True) and a.get("cookies") and a.get("ok") is not False
@@ -2065,7 +2298,9 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error,
+                session_key=_session_key(http_request, req),
+                session_prompt=req.prompt)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -2207,7 +2442,7 @@ _SSE_HEADERS = {
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatRequest, response: Response = None, _=Depends(auth)):
+async def chat_completions(req: ChatRequest, http_request: Request, response: Response = None, _=Depends(auth)):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
 
     说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
@@ -2225,10 +2460,12 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
     # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
+    session_key = _session_key(http_request, req)
     tool_note = build_tools_prompt(req.tools) if CFG.tool_protocol else ""
-    if tool_note:
+    if tool_note and not session_key:
         # 放在末尾：开头是 agent 自己的 system 提示，夹在中间容易被忽略；
         # 紧贴用户消息之前，模型对末尾指令的遵守度明显更高。
+        # 会话模式下 tool_note 作为 suffix 拼到增量/交接 prompt 末尾。
         prompt = prompt + "\n\n" + tool_note
 
     # 图片先校验/归一成 Data URL（非法或超限直接 400），纯文本时这里什么都不做。
@@ -2237,15 +2474,16 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
-    if not acc:
-        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+    if session_key:
+        acc_id, cookies, expires = None, {}, None  # 账号由会话状态决定
+    else:
+        acc = store.pick_account(rotate=True)
+        if not acc:
+            raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+        acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
-    acc_id = acc["id"]
-    cookies = acc["cookies"]
-    expires = acc.get("cookies_exp")
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -2271,7 +2509,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 stream_gen = _tee(safe_chat_stream(
                     cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images))
+                    reference_images=images, session_key=session_key,
+                    session_messages=_normalized_chat_messages(req.messages),
+                    prompt_suffix=tool_note if session_key else ""))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -2317,12 +2557,15 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                 "choices": [],
                                 "usage": _chat_usage(prompt, "".join(raw_out))})
                 yield "data: [DONE]\n\n"
-                store.mark(acc_id, True, "")
+                if acc_id:
+                    store.mark(acc_id, True, "")
             except MuseAuthError as exc:
-                store.mark(acc_id, False, str(exc))
+                if acc_id:
+                    store.mark(acc_id, False, str(exc))
                 yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
             except MuseGenerationError as exc:
-                store.mark(acc_id, True, f"助手超时: {str(exc)[:60]}")
+                if acc_id:
+                    store.mark(acc_id, True, f"助手超时: {str(exc)[:60]}")
                 try:
                     engine.reset_thread()
                 except Exception:
@@ -2336,7 +2579,9 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+            reference_images=images, session_key=session_key,
+            session_messages=_normalized_chat_messages(req.messages),
+            prompt_suffix=tool_note if session_key else ""))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2403,7 +2648,7 @@ def _sse_event(event: str, data: dict) -> str:
 
 
 @app.post("/v1/responses")
-async def responses_api(req: ResponsesRequest, response: Response = None, _=Depends(auth)):
+async def responses_api(req: ResponsesRequest, http_request: Request, response: Response = None, _=Depends(auth)):
     """OpenAI Responses API —— 新版 Codex 默认走这个端点。
 
     只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
@@ -2420,14 +2665,18 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
-    if not acc:
-        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+    session_key = _session_key(http_request, req)
+    if session_key:
+        acc_id, cookies, expires = None, {}, None
+    else:
+        acc = store.pick_account(rotate=True)
+        if not acc:
+            raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+        acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
 
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
-    acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
@@ -2460,7 +2709,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                 full = ""
                 for chunk in safe_chat_stream(
                         cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images):
+                        reference_images=images, session_key=session_key,
+                        session_messages=_normalized_chat_messages(messages)):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -2488,7 +2738,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     def run() -> str:
         return "".join(safe_chat_stream(
             cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+            reference_images=images, session_key=session_key,
+            session_messages=_normalized_chat_messages(messages)))
 
     try:
         text = await asyncio.to_thread(run)
@@ -2510,10 +2761,15 @@ class AnthropicMessagesRequest(BaseModel):
     stream: bool = False
     temperature: float | None = None
     tools: list[dict] | None = None
+    # 会话亲和标识（可选；header X-Session-Id 优先）
+    user: str | None = None
+    session_key: str | None = None
+    session_id: str | None = None
+    prompt_cache_key: str | None = None
 
 
 @app.post("/v1/messages")
-async def anthropic_messages(req: AnthropicMessagesRequest, response: Response = None, _=Depends(auth)):
+async def anthropic_messages(req: AnthropicMessagesRequest, http_request: Request, response: Response = None, _=Depends(auth)):
     """Anthropic Messages API 兼容端点 —— 仅支持纯文本对话（含流式事件）。
 
     只实现纯文本子集：文本进 → 文本出（历史 tool_use / tool_result 块仅
@@ -2572,12 +2828,18 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         raise HTTPException(400, "messages 为空")
 
     model = resolve_model(req.model, default="muse-spark")
-    acc = store.pick_account(rotate=True)
-    if not acc:
-        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+    session_key = _session_key(http_request, req)
+    session_messages = ([{"role": "system", "content": system_text}] if system_text else []) + [
+        {"role": r, "content": t} for r, t in turns]
+    if session_key:
+        acc_id, cookies, expires = None, {}, None
+    else:
+        acc = store.pick_account(rotate=True)
+        if not acc:
+            raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+        acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
-    acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
     timeout = int(CFG.chat_timeout)
 
     if req.stream:
@@ -2606,7 +2868,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                     "content_block": {"type": "text", "text": ""},
                 })
                 raw_out: list[str] = []
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id,
+                                              session_key=session_key,
+                                              session_messages=session_messages):
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
@@ -2637,7 +2901,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         )
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id,
+                                        session_key=session_key,
+                                        session_messages=session_messages))
 
     try:
         text = await asyncio.to_thread(run)

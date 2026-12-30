@@ -585,6 +585,17 @@ class Store:
                 ready = [a for a in live if a.get("ok") is not False and (a.get("video_cooldown_until") or 0) <= now]
                 if not ready:
                     return None
+                # 会话亲和：preferred 账号未冷却时优先选它，不再忽略
+                if preferred_id and not rotate and not force_rotate:
+                    for a in ready:
+                        if a["id"] == preferred_id:
+                            self._sticky_id = preferred_id
+                            self._sticky_count = 1
+                            if record_use:
+                                a["last_used"] = now
+                                a["use_count"] = a.get("use_count", 0) + 1
+                                _write(self.cfg.accounts_file, self.accounts)
+                            return a
                 candidates = ready
             else:
                 if preferred_id and not rotate and not force_rotate:

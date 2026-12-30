@@ -1142,13 +1142,60 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
-    def reset_thread(self, for_chat: bool = False):
-        """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
-        对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
+    def current_thread_path(self) -> str | None:
+        """当前页面所在的 thread 路径；/thread/new 或读不到时返回 None。"""
         if not self.page:
-            return
+            return None
         try:
-            needs_nav = self.page.js("""(function(forChat){
+            path = str(self.page.js("window.location.pathname") or "").strip()
+        except Exception:
+            return None
+        if path == "/thread/new" or not re.match(r"^/thread/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$", path):
+            return None
+        return path
+
+    def _open_thread(self, thread_path: str) -> bool:
+        """导航回已有 thread 并确认输入框就绪；失败返回 False 由调用方开新对话。"""
+        if not self.page:
+            return False
+        try:
+            if self.current_thread_path() == thread_path and self.page.js(
+                    "!!document.querySelector('textarea')"):
+                stuck = self.page.js(
+                    "(function(){var t=document.body?document.body.innerText:'';"
+                    "return t.indexOf('Still sending')!==-1||t.indexOf('Connecting...')!==-1;})()")
+                if not stuck:
+                    return True
+            self.page.send("Page.navigate", {"url": "https://muse.ai" + thread_path})
+            t_end = time.time() + 15.0
+            while time.time() < t_end:
+                time.sleep(0.1)
+                try:
+                    ready = self.page.js(
+                        "document.readyState==='complete' && !!document.querySelector('textarea')")
+                except Exception:
+                    ready = False
+                if ready and self.current_thread_path() == thread_path:
+                    self._wait_ws_ready(self.page, timeout=12.0)
+                    return self.current_thread_path() == thread_path
+            return False
+        except Exception:
+            return False
+
+    def reset_thread(self, for_chat: bool = False, thread_path: str | None = None,
+                     force_new: bool = False):
+        """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
+        对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。
+        给了 thread_path 时优先导航回该对话继续；force_new 时强制开新对话
+        （会话隔离/轮换/迁移），不复用热页面上的旧对话。返回是否复用了已有 thread。"""
+        if not self.page:
+            return False
+        if thread_path and not force_new:
+            if self._open_thread(thread_path):
+                return True
+            force_new = True
+        try:
+            needs_nav = self.page.js("""(function(forChat, forceNew){
                 var d = document.querySelector('[role="dialog"]');
                 if (d) {
                     // 优先点明确的关闭按钮；视频查看器里第一个按钮可能是「下载」，不能盲点
@@ -1171,11 +1218,13 @@ class MuseEngine:
                 var bodyTxt = document.body ? (document.body.innerText || '') : '';
                 var hasStuck = bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
                 if (hasStop || hasStuck || hasAtts) return true;
-                if (forChat) {
+                if (forChat && !forceNew) {
                     return bubbleCount >= 24;
                 }
                 return (window.location.pathname !== '/thread/new') || bubbleCount > 0;
-            })(%s)""" % ("true" if for_chat else "false"))
+            })(%s, %s)""" % ("true" if for_chat else "false",
+                              "true" if force_new else "false"))
+            # force_new 时上面 JS 已按生图规则判断（不在 /thread/new 或有气泡就导航）
             if needs_nav:
                 self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
                 t_end = time.time() + 10.0
@@ -1191,6 +1240,7 @@ class MuseEngine:
                 self._wait_ws_ready(self.page, timeout=12.0)
         except Exception:
             pass
+        return False
 
     # Set by the app: persist cookies that muse.ai rotated during an engine-side renewal.
     cookie_sink = None
@@ -1839,7 +1889,7 @@ class MuseEngine:
                     except Exception:
                         pass
 
-            # 发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
+            # COOL AI 2026-11-08：发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
             # 补点一次发送；60 秒仍没发出就报错，交给外层换号重试（以前要干等到总超时 10 分钟）。
             if elapsed > 25.0 and cur_cnt == base_agent_cnt:
                 unsent = self._composer_unsent()
@@ -2419,7 +2469,9 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    thread_path: str | None = None, force_new_thread: bool = False,
+                    on_thread=None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -2427,12 +2479,18 @@ class MuseEngine:
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=True)
+        self.reset_thread(for_chat=True, thread_path=thread_path,
+                          force_new=force_new_thread)
         refs = list(reference_images or [])
         upload = self._attach_images(refs) if refs else None
         try:
             yield from self._chat_stream_turn(prompt, timeout, stop_event)
         finally:
+            if on_thread:
+                try:
+                    on_thread(self.current_thread_path())
+                except Exception:
+                    pass
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
@@ -2991,10 +3049,12 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, thread_path: str | None = None,
+                 force_new_thread: bool = False, on_thread=None) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
+        self.reset_thread(for_chat=False, thread_path=thread_path,
+                          force_new=force_new_thread)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         upload = self._attach_images(refs) if refs else None
@@ -3004,6 +3064,11 @@ class MuseEngine:
             return self._generate_attached(prompt, expect, deadline, on_progress,
                                            stop_event, (upload or {}).get("hashes") or set())
         finally:
+            if on_thread:
+                try:
+                    on_thread(self.current_thread_path())
+                except Exception:
+                    pass
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
