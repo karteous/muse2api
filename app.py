@@ -69,7 +69,8 @@ from store import (
 )
 from affinity import (SessionStore, build_handoff, build_tools_prompt,
                       describe_params as _describe_params, incremental_messages,
-                      latest_media_result, parse_tool_calls, prompts_differ,
+                      decide_stream_error, latest_media_result,
+                      parse_tool_calls, prompts_differ,
                       resolve_session_key, tool_marker_present, tool_names)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -559,6 +560,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         last_exc = None
         leased_id = None
         slot_acquired = False
+        yielded_any = False
         session_ctx = SESSIONS.locked(session_key) if session_key else None
         try:
             if session_ctx is not None:
@@ -667,25 +669,38 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         on_thread=lambda path: captured.__setitem__("path", path),
                     ):
                         yielded = True
+                        yielded_any = True
                         chunks.append(chunk)
                         q.put(("data", chunk))
                         if stop_event.is_set():
                             return
-                    if cur_id:
-                        store.mark(cur_id, True, "")
-                        _sync_cookies(cur_id)
-                    if session_key:
-                        SESSIONS.record_chat(
+                    # 内容已全部发出后的收尾动作逐个容错：失败只记日志，
+                    # 绝不把已成功的流变成 error（下游会整轮标失败）。
+                    for stage, fn in (
+                        ("store.mark", lambda: cur_id and store.mark(cur_id, True, "")),
+                        ("sync_cookies", lambda: cur_id and _sync_cookies(cur_id)),
+                        ("record_chat", lambda: session_key and SESSIONS.record_chat(
                             session_key, session_messages or [], "".join(chunks),
                             cur_id, captured.get("path"),
-                            new_thread=new_thread, migrated=migrated)
+                            new_thread=new_thread, migrated=migrated)),
+                    ):
+                        try:
+                            fn()
+                        except Exception:
+                            log.exception("对话收尾失败（已忽略）stage=%s", stage)
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
                     if cur_id:
-                        store.mark(cur_id, False, str(exc))
+                        try:
+                            store.mark(cur_id, False, str(exc))
+                        except Exception:
+                            log.exception("对话收尾失败（已忽略）stage=store.mark.auth")
                         tried_ids.add(cur_id)
-                    engine.close_current_page()
+                    try:
+                        engine.close_current_page()
+                    except Exception:
+                        log.exception("对话收尾失败（已忽略）stage=close_page.auth")
                     if yielded:
                         break
                     if session_key:
@@ -694,7 +709,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     last_exc = exc
                     if cur_id:
                         tried_ids.add(cur_id)
-                    engine.close_current_page()
+                    try:
+                        engine.close_current_page()
+                    except Exception:
+                        log.exception("对话收尾失败（已忽略）stage=close_page.quota")
                     if yielded or not session_key:
                         break
                     continue  # 额度耗尽 -> 带交接包迁移
@@ -708,25 +726,31 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         # 会话模式下普通失败不偷偷换号，避免记忆断裂
                         break
             if last_exc is not None:
-                q.put(("error", last_exc))
+                if yielded_any:
+                    # 已有内容发出：正常收尾，不再发 error 污染整轮
+                    log.exception("对话流已发出内容后异常，正常收尾 stage=worker",
+                                  exc_info=last_exc)
+                else:
+                    q.put(("error", last_exc))
         except Exception as exc:
-            q.put(("error", exc))
+            if yielded_any:
+                log.exception("对话流已发出内容后异常，正常收尾 stage=worker.outer")
+            else:
+                q.put(("error", exc))
         finally:
-            try:
-                if leased_id:
-                    ACCOUNT_POOL.release(leased_id)
-                engine.close_current_page()
-            except Exception as exc:
-                log.warning("对话清理失败: %s", type(exc).__name__)
-            finally:
+            # finally 里每个动作独立容错，保证 done 一定送达
+            for stage, fn in (
+                ("release_account", lambda: leased_id and ACCOUNT_POOL.release(leased_id)),
+                ("close_page", engine.close_current_page),
+                ("clear_proxy", _clear_account_proxy),
+                ("release_slot", lambda: slot_acquired and GEN_LOCK.release()),
+                ("session_exit", lambda: session_ctx and session_ctx.__exit__(None, None, None)),
+            ):
                 try:
-                    _clear_account_proxy()
-                finally:
-                    if slot_acquired:
-                        GEN_LOCK.release()
-                    if session_ctx is not None:
-                        session_ctx.__exit__(None, None, None)
-                    q.put(("done", None))
+                    fn()
+                except Exception:
+                    log.exception("对话清理失败（已忽略）stage=%s", stage)
+            q.put(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -2399,11 +2423,33 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
 
     if req.stream:
         def sync_stream():
+            sent_text = ""       # 已作为 content 发出的文本
+            buf, mode = "", None  # tools 缓冲模式下未发出的文本
+            finished = False     # finish/[DONE] 已发出后异常只记日志
+            raw_out: list[str] = []
+
+            def _emit(text):
+                nonlocal sent_text
+                for piece in _pace_text(text):
+                    sent_text += piece
+                    yield _sse(_chat_chunk(cid, created, model,
+                                           {"content": piece}))
+
+            def _close(finish):
+                nonlocal finished
+                yield _sse(_chat_chunk(cid, created, model, {},
+                                       finish=finish))
+                if _want_usage(req.stream_options):
+                    yield _sse({"id": cid, "object": "chat.completion.chunk",
+                                "created": created, "model": model,
+                                "choices": [],
+                                "usage": _chat_usage(prompt, "".join(raw_out))})
+                yield "data: [DONE]\n\n"
+                finished = True
+
             try:
                 # 握手建立瞬间立即发送 role: assistant 首包，让下游客户端秒级捕获光标
                 yield _sse(_chat_chunk(cid, created, model, {"role": "assistant"}))
-
-                raw_out: list[str] = []
 
                 def _tee(gen):
                     for piece in gen:
@@ -2417,65 +2463,99 @@ async def chat_completions(req: ChatRequest, http_request: Request, response: Re
                     prompt_suffix=tool_note if session_key else ""))
                 if not tool_note:
                     for chunk in stream_gen:
-                        for piece in _pace_text(chunk):
-                            yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
-                    yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                        yield from _emit(chunk)
+                    yield from _close("stop")
                 else:
                     # 带 tools 时先缓冲：出现工具标记（代码块/JSON 指令）就
                     # 缓冲到结束再解析，保证"简短文字+```json 调用```"能
                     # 解析出 tool_calls 且正文不重复；长文本无标记才转直发。
-                    buf, mode = "", None
                     for chunk in stream_gen:
                         if mode == "text":
-                            for piece in _pace_text(chunk):
-                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                            yield from _emit(chunk)
                             continue
                         buf += chunk
                         if mode is None and tool_marker_present(buf):
                             mode = "maybe_tool"
                         elif mode is None and len(buf) > 800:
                             mode = "text"
-                            for piece in _pace_text(buf):
-                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                            yield from _emit(buf)
                             buf = ""
                     if mode == "text":
-                        yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                        yield from _close("stop")
                     else:
                         calls, rest = parse_tool_calls(buf, tool_names(req.tools))
+                        buf = ""
                         if calls:
                             if rest:
-                                for piece in _pace_text(rest):
-                                    yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                                yield from _emit(rest)
                             for piece in tool_call_deltas(calls):
-                                yield _sse(_chat_chunk(cid, created, model, {"tool_calls": piece}))
-                            yield _sse(_chat_chunk(cid, created, model, {}, finish="tool_calls"))
+                                yield _sse(_chat_chunk(
+                                    cid, created, model,
+                                    {"tool_calls": piece}))
+                            yield from _close("tool_calls")
                         else:
-                            if buf:
-                                for piece in _pace_text(buf):
-                                    yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
-                            yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
-                if _want_usage(req.stream_options):
-                    yield _sse({"id": cid, "object": "chat.completion.chunk",
-                                "created": created, "model": model,
-                                "choices": [],
-                                "usage": _chat_usage(prompt, "".join(raw_out))})
-                yield "data: [DONE]\n\n"
+                            if rest:
+                                yield from _emit(rest)
+                            yield from _close("stop")
                 if acc_id:
-                    store.mark(acc_id, True, "")
-            except MuseAuthError as exc:
-                if acc_id:
-                    store.mark(acc_id, False, str(exc))
-                yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
-            except MuseGenerationError as exc:
-                if acc_id:
-                    store.mark(acc_id, True, f"助手超时: {str(exc)[:60]}")
-                try:
-                    engine.reset_thread()
-                except Exception:
-                    pass
-                yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
-            except Exception as exc:
-                yield _sse({"error": {"message": f"内部错误: {exc}", "type": "server_error", "code": 500}})
+                    try:
+                        store.mark(acc_id, True, "")
+                    except Exception:
+                        log.exception("对话收尾失败（已忽略）stage=store.mark.stream")
+            except Exception as exc:  # noqa: BLE001
+                if finished:
+                    log.exception("对话流已收尾后异常（已忽略）stage=chat.after_done")
+                    return
+                # 已有内容/缓冲时正常收尾，绝不补 error 事件：
+                # pi-ai 等下游收到 error 会把已显示的整轮标成失败。
+                calls, rest = (None, buf)
+                if tool_note and buf:
+                    try:
+                        calls, rest = parse_tool_calls(buf, tool_names(req.tools))
+                    except Exception:
+                        log.exception("异常收尾解析 tool_calls 失败 stage=chat.parse")
+                        calls, rest = None, buf
+                decision = decide_stream_error(sent_text, rest or "",
+                                               has_tool_calls=bool(calls))
+                if decision["action"] == "complete":
+                    log.exception("对话流已发出内容后异常，正常收尾 stage=chat.stream")
+                    try:
+                        if decision["flush_text"]:
+                            yield from _emit(decision["flush_text"])
+                        if calls:
+                            for piece in tool_call_deltas(calls):
+                                yield _sse(_chat_chunk(
+                                    cid, created, model,
+                                    {"tool_calls": piece}))
+                        yield from _close(decision["finish_reason"])
+                    except Exception:
+                        log.exception("异常收尾发送失败 stage=chat.close")
+                    return
+                # 无任何内容：保持原 error SSE 行为
+                if isinstance(exc, MuseAuthError):
+                    if acc_id:
+                        try:
+                            store.mark(acc_id, False, str(exc))
+                        except Exception:
+                            log.exception("对话收尾失败（已忽略）stage=store.mark.auth")
+                    yield _sse({"error": {"message": str(exc),
+                                          "type": "auth_error", "code": 401}})
+                elif isinstance(exc, MuseGenerationError):
+                    if acc_id:
+                        try:
+                            store.mark(acc_id, True, f"助手超时: {str(exc)[:60]}")
+                        except Exception:
+                            log.exception("对话收尾失败（已忽略）stage=store.mark.gen")
+                    try:
+                        engine.reset_thread()
+                    except Exception:
+                        pass
+                    yield _sse({"error": {"message": str(exc),
+                                          "type": "server_error", "code": 502}})
+                else:
+                    log.exception("对话流失败（无内容）stage=chat.stream")
+                    yield _sse({"error": {"message": f"内部错误: {exc}",
+                                          "type": "server_error", "code": 500}})
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
@@ -2609,47 +2689,19 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
 
     if req.stream:
         def sync_stream():
-            try:
-                yield _sse_event("response.created", {
-                    "type": "response.created",
-                    "response": envelope("in_progress")})
-                yield _sse_event("response.output_item.added", {
-                    "type": "response.output_item.added", "output_index": 0,
-                    "item": {"id": mid, "type": "message", "role": "assistant",
-                             "status": "in_progress", "content": []}})
-                yield _sse_event("response.content_part.added", {
-                    "type": "response.content_part.added", "item_id": mid,
-                    "output_index": 0, "content_index": 0,
-                    "part": {"type": "output_text", "text": "",
-                             "annotations": []}})
-                full, buf, mode = "", "", None
-                for chunk in safe_chat_stream(
-                        cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images, session_key=session_key,
-                        session_messages=_normalized_chat_messages(messages),
-                        prompt_suffix=tool_note if session_key else ""):
-                    full += chunk
-                    if not tool_note or mode == "text":
-                        yield _sse_event("response.output_text.delta", {
-                            "type": "response.output_text.delta", "item_id": mid,
-                            "output_index": 0, "content_index": 0, "delta": chunk})
-                        continue
-                    buf += chunk
-                    if mode is None and tool_marker_present(buf):
-                        mode = "maybe_tool"
-                    elif mode is None and len(buf) > 800:
-                        mode = "text"
-                        yield _sse_event("response.output_text.delta", {
-                            "type": "response.output_text.delta", "item_id": mid,
-                            "output_index": 0, "content_index": 0, "delta": buf})
-                        buf = ""
-                calls, text = (None, full)
-                if tool_note and mode != "text":
-                    calls, text = parse_tool_calls(buf, tool_names(req.tools))
-                    if text:
-                        yield _sse_event("response.output_text.delta", {
-                            "type": "response.output_text.delta", "item_id": mid,
-                            "output_index": 0, "content_index": 0, "delta": text})
+            full, buf, mode = "", "", None
+            emitted = ""     # 已作为 delta 发出的文本
+            finished = False
+
+            def _delta(text):
+                nonlocal emitted
+                emitted += text
+                return _sse_event("response.output_text.delta", {
+                    "type": "response.output_text.delta", "item_id": mid,
+                    "output_index": 0, "content_index": 0, "delta": text})
+
+            def _close_events(text, calls):
+                nonlocal finished
                 yield _sse_event("response.output_text.done", {
                     "type": "response.output_text.done", "item_id": mid,
                     "output_index": 0, "content_index": 0, "text": text})
@@ -2682,8 +2734,68 @@ async def responses_api(req: ResponsesRequest, http_request: Request, response: 
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
                     "response": envelope("completed", text, calls)})
+                finished = True
+
+            try:
+                yield _sse_event("response.created", {
+                    "type": "response.created",
+                    "response": envelope("in_progress")})
+                yield _sse_event("response.output_item.added", {
+                    "type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": mid, "type": "message", "role": "assistant",
+                             "status": "in_progress", "content": []}})
+                yield _sse_event("response.content_part.added", {
+                    "type": "response.content_part.added", "item_id": mid,
+                    "output_index": 0, "content_index": 0,
+                    "part": {"type": "output_text", "text": "",
+                             "annotations": []}})
+                for chunk in safe_chat_stream(
+                        cookies, prompt, expires, timeout, account_id=acc_id,
+                        reference_images=images, session_key=session_key,
+                        session_messages=_normalized_chat_messages(messages),
+                        prompt_suffix=tool_note if session_key else ""):
+                    full += chunk
+                    if not tool_note or mode == "text":
+                        yield _delta(chunk)
+                        continue
+                    buf += chunk
+                    if mode is None and tool_marker_present(buf):
+                        mode = "maybe_tool"
+                    elif mode is None and len(buf) > 800:
+                        mode = "text"
+                        yield _delta(buf)
+                        buf = ""
+                calls, text = (None, full)
+                if tool_note and mode != "text":
+                    calls, text = parse_tool_calls(buf, tool_names(req.tools))
+                    buf = ""
+                    if text:
+                        yield _delta(text)
+                yield from _close_events(text, calls)
             except Exception as exc:  # noqa: BLE001
-                log.warning("responses 流式失败: %s", exc)
+                if finished:
+                    log.exception("responses 流已收尾后异常（已忽略）stage=responses.after_done")
+                    return
+                # 已有内容/缓冲时正常 completed 收尾，不发 response.failed
+                calls, rest = (None, buf)
+                if tool_note and buf:
+                    try:
+                        calls, rest = parse_tool_calls(buf, tool_names(req.tools))
+                    except Exception:
+                        log.exception("异常收尾解析 tool_calls 失败 stage=responses.parse")
+                        calls, rest = None, buf
+                decision = decide_stream_error(emitted, rest or "",
+                                               has_tool_calls=bool(calls))
+                if decision["action"] == "complete":
+                    log.exception("responses 流已发出内容后异常，正常收尾 stage=responses.stream")
+                    try:
+                        if decision["flush_text"]:
+                            yield _delta(decision["flush_text"])
+                        yield from _close_events(emitted, calls)
+                    except Exception:
+                        log.exception("异常收尾发送失败 stage=responses.close")
+                    return
+                log.exception("responses 流式失败（无内容）stage=responses.stream")
                 yield _sse_event("response.failed", {
                     "type": "response.failed",
                     "response": envelope("failed")})

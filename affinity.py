@@ -729,3 +729,26 @@ def prompts_differ(previous: str | None, current: str | None) -> bool:
     if not prev:
         return False
     return prev != _norm_text(current)
+
+
+def decide_stream_error(sent_text: str = "", buffered_text: str = "",
+                        has_tool_calls: bool = False) -> dict:
+    """流式中途异常的收尾决策（纯函数）。
+
+    已有内容发出、缓冲里有待发文本、或已解析出 tool_calls 时，
+    正常收尾（补发缓冲 + finish + [DONE]），绝不再补 error 事件——
+    下游（pi-ai 等）收到 error 会把已完整显示的整轮标成失败。
+    只有什么内容都没有时才发 error。
+    返回 {action, flush_text, finish_reason}。
+    """
+    sent = sent_text or ""
+    buf = buffered_text or ""
+    if has_tool_calls:
+        return {"action": "complete", "flush_text": buf,
+                "finish_reason": "tool_calls"}
+    if sent or buf:
+        # 缓冲若已是已发内容的后缀（重复跟踪），不要重复补发
+        flush = "" if (buf and sent.endswith(buf)) else buf
+        return {"action": "complete", "flush_text": flush,
+                "finish_reason": "stop"}
+    return {"action": "error", "flush_text": "", "finish_reason": None}
