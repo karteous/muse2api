@@ -2400,7 +2400,7 @@ def estimate_tokens(text: str | None) -> int:
 
 
 def _chat_usage(prompt: str, completion: str) -> dict:
-    """MUSE2API_ESTIMATE_USAGE=1 时返回估算用量，否则保持原来的全 0。"""
+    """默认返回估算用量；MUSE2API_ESTIMATE_USAGE=0 时保持全 0。"""
     if not CFG.estimate_usage:
         return dict(_ZERO_USAGE)
     p, c = estimate_tokens(prompt), estimate_tokens(completion)
