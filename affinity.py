@@ -21,7 +21,8 @@ from contextlib import contextmanager
 _THREAD_RE = re.compile(r"^/thread/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-# body 字段优先级（header 永远优先于 body）
+# header 作命名空间；body 显式 session_key/session_id 单独优先，
+# prompt_cache_key/user 作每会话标识与 header 组合（见 resolve_session_key）
 _BODY_FIELDS = ("session_key", "session_id", "prompt_cache_key", "user")
 _HEADER_FIELDS = ("x-session-id", "x-session-key")
 
@@ -42,10 +43,50 @@ def normalize_session_key(value) -> str | None:
     return text
 
 
+def _body_field(body, field):
+    if body is None:
+        return None
+    value = body.get(field) if isinstance(body, dict) else getattr(body, field, None)
+    return normalize_session_key(value)
+
+
+def _combine_session_key(namespace: str, per_conversation: str) -> str:
+    """header 命名空间 + body 每会话标识组合成独立 session key。
+
+    组合后超过 normalize 的 256 上限会被判无效/丢区分度，故超限时
+    对 body 部分（必要时连命名空间）取哈希截断，保证总长在限内且
+    不同每会话标识仍映射到不同 key。
+    """
+    combined = f"{namespace}#{per_conversation}"
+    if len(combined) <= 256:
+        return combined
+    body_hash = hashlib.sha256(per_conversation.encode()).hexdigest()[:32]
+    if len(namespace) + 1 + len(body_hash) <= 256:
+        return f"{namespace}#{body_hash}"
+    ns_hash = hashlib.sha256(namespace.encode()).hexdigest()[:32]
+    return f"{ns_hash}#{body_hash}"
+
+
 def resolve_session_key(headers=None, body=None) -> str | None:
-    """header X-Session-Id 优先，其次 body 的 session_key/session_id/
-    prompt_cache_key/user。headers 可为 dict 或 Starlette Headers；
-    body 可为 dict 或带同名字段的对象。"""
+    """解析 session key，区分「宿主命名空间」与「每会话标识」。
+
+    - body 显式 session_key/session_id：单独使用（兼容旧客户端，
+      优先于 header）。
+    - header X-Session-Id/X-Session-Key 是命名空间（如 Toonflow 文本
+      供应商里写死的 toonflow-main）；body 的 prompt_cache_key/user
+      是每会话标识。两者都有且不同时组合为 f"{header}#{body}"，
+      使宿主每个会话各有独立 session state（独立 Muse 旁聊）；
+      相同则只用 header。
+    - 只有 header（媒体供应商 muse2api.ts 即如此）时不变；只有
+      body 时按 session_key/session_id/prompt_cache_key/user 顺序取。
+    headers 可为 dict 或 Starlette Headers；body 可为 dict 或带同名
+    字段的对象。
+    """
+    for field in ("session_key", "session_id"):
+        key = _body_field(body, field)
+        if key:
+            return key
+    header_key = None
     if headers is not None:
         lowered = {}
         try:
@@ -55,16 +96,17 @@ def resolve_session_key(headers=None, body=None) -> str | None:
         for name, value in items:
             lowered[str(name).lower()] = value
         for field in _HEADER_FIELDS:
-            key = normalize_session_key(lowered.get(field))
-            if key:
-                return key
-    if body is not None:
-        for field in _BODY_FIELDS:
-            value = body.get(field) if isinstance(body, dict) else getattr(body, field, None)
-            key = normalize_session_key(value)
-            if key:
-                return key
-    return None
+            header_key = normalize_session_key(lowered.get(field))
+            if header_key:
+                break
+    per_conversation = None
+    for field in ("prompt_cache_key", "user"):
+        per_conversation = _body_field(body, field)
+        if per_conversation:
+            break
+    if header_key and per_conversation and per_conversation != header_key:
+        return _combine_session_key(header_key, per_conversation)
+    return header_key or per_conversation
 
 
 def valid_thread_path(path) -> str | None:
@@ -237,6 +279,37 @@ def _fallback_delta(incoming_ns: list[dict]) -> list[dict]:
         if (incoming_ns[idx].get("role") or "") in ("user", "tool"):
             return [incoming_ns[idx]]
     return list(incoming_ns[-1:]) if incoming_ns else []
+
+
+def is_new_host_conversation(state: dict | None,
+                             messages: list[dict] | None) -> bool:
+    """判定宿主（Toonflow）是否新建了会话（请求没带每会话标识时兜底）。
+
+    已有 state 且有 thread_path/transcript、本轮非 system 消息只有
+    首句 user（无 assistant/tool 历史）、而已存 chat_history/
+    transcript 里已有 assistant 回复时，判定为宿主新建会话：应同
+    账号新开 Muse 旁聊、不带交接包，并重置 session 记录。
+    已存记录还没有 assistant 回复时不误判（首轮重试/未完成轮次
+    仍走原 thread）。取舍：重试同一首句也会被判新会话新开旁聊，
+    这是无每会话标识时可接受的代价。切回旧宿主会话（带 assistant
+    历史）不会触发，会进当前旁聊——无标识时的已知限制。
+    """
+    if not state:
+        return False
+    if not state.get("thread_path") and not state.get("transcript"):
+        return False
+    incoming_ns = [m for m in (messages or []) if not _is_system(m)]
+    if len(incoming_ns) != 1:
+        return False
+    if (incoming_ns[0].get("role") or "") != "user":
+        return False
+    for stored in (state.get("chat_history") or [],
+                   state.get("transcript") or []):
+        for msg in stored:
+            if (msg.get("role") or "") == "assistant" and \
+                    str(msg.get("content") or "").strip():
+                return True
+    return False
 
 
 def aligned_delta(state: dict | None, messages: list[dict],
@@ -584,6 +657,26 @@ class SessionStore:
                 state["migrations"] = int(state.get("migrations") or 0) + 1
             self._finish_locked(state, account_id, thread_path, new_thread,
                                 keep_thread=not new_thread)
+            return copy.deepcopy(state)
+
+    def reset_conversation(self, key: str):
+        """宿主新建会话时重置该 session 的对话记录，保留账号绑定。
+
+        清 thread_path/transcript/chat_history/tools_signature 与
+        turn 计数，避免下一轮锚点对齐到旧会话历史、或交接包带上
+        旧会话内容；account_id 保留，新旁聊仍开在同一账号。
+        """
+        with self._lock:
+            state = self._ensure_locked(key)
+            state["thread_path"] = None
+            state["transcript"] = []
+            state["chat_history"] = []
+            state["tools_signature"] = None
+            state["turns"] = 0
+            state["thread_turns"] = 0
+            state["thread_chars"] = 0
+            state["updated_at"] = int(time.time())
+            self._save_locked()
             return copy.deepcopy(state)
 
     def apply_migration(self, key: str, new_account_id, new_thread_path):

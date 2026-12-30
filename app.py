@@ -72,7 +72,8 @@ from affinity import (SYSTEM_UPDATE_MARKER, TOOL_REMINDER, SessionStore,
                       describe_params as _describe_params,
                       decide_stream_error, latest_media_result,
                       parse_tool_calls, prompts_differ, render_delta_prompt,
-                      resolve_session_key, tool_marker_present, tool_names,
+                      is_new_host_conversation, resolve_session_key,
+                      tool_marker_present, tool_names,
                       tool_prompt_mode, tools_signature)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -574,6 +575,18 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 return
             state = SESSIONS.get(session_key) if session_key else None
             rotation = bool(state and SESSIONS.needs_rotation(state))
+            # 宿主新建会话兜底（请求没带每会话标识时）：本轮只有首句
+            # user、已存记录却已有 assistant 回复，判定 Toonflow 新建
+            # 会话。同账号新开旁聊、不带交接包，重置 session 记录
+            # （保留账号绑定）。只在循环前判一次：attempt>0 的额度
+            # 迁移基于重置后状态，不会误判、也不会把旧会话交接过去。
+            # 重试同一首句也会新开旁聊，这是无标识时的可接受取舍。
+            new_host_conversation = bool(
+                session_key and is_new_host_conversation(
+                    state, session_messages or []))
+            if new_host_conversation:
+                state = SESSIONS.reset_conversation(session_key)
+                rotation = False
             migrated = False
             tried_ids: set[str] = set()
             if state and state.get("account_id"):
@@ -675,7 +688,10 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                                                     session_messages,
                                                     middle=middle)
                     else:
-                        reason = "首轮"
+                        # 新会话与首轮同路：force_new 新开旁聊，完整
+                        # system+工具协议+首句（state 已重置，aligned
+                        # delta 为 initial 全量，tool 协议强制完整版）
+                        reason = "新会话" if new_host_conversation else "首轮"
                         force_new = new_thread = True
                         sent_entries = list(session_messages or [])
                         send_prompt = _delta_prompt(sent_entries, prompt,

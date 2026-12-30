@@ -11,10 +11,15 @@ from affinity import (SessionStore, build_handoff, incremental_messages,
 
 
 class ResolveKeyTest(unittest.TestCase):
-    def test_header_wins_over_body(self):
+    def test_explicit_body_key_wins_alone(self):
+        # body 显式 session_key/session_id 单独优先，不与 header 组合
         key = resolve_session_key({"X-Session-Id": "head-1"},
                                   {"session_key": "body-1", "user": "u1"})
-        self.assertEqual(key, "head-1")
+        self.assertEqual(key, "body-1")
+        key = resolve_session_key({"X-Session-Id": "head-1"},
+                                  {"session_id": "body-2",
+                                   "prompt_cache_key": "p1"})
+        self.assertEqual(key, "body-2")
 
     def test_body_priority(self):
         self.assertEqual(resolve_session_key({}, {"user": "u", "session_id": "s"}), "s")
