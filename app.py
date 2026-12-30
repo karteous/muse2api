@@ -638,7 +638,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     # 必对不上，旧逻辑据此每轮新开旁聊。改用锚点对齐算
                     # 增量（aligned_delta）。
                     # 降噪：复用轮 system 只附实质差异段、工具协议同
-                    # thread 只首轮发完整版其余一行提醒，用户最新消息
+                    # thread 只首轮发完整版其余不重复，用户最新消息
                     # 原文放最后——否则几千字设定+协议把短句淹没，模型
                     # 转而回应设定/延续旧开场。迁移/轮换交接包仍带
                     # 完整设定与完整工具协议。
@@ -655,9 +655,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         state, tool_signature, force_full=not reuse)
                     if tool_mode == "full" and not prompt_suffix:
                         tool_mode = "none"
-                    middle = (prompt_suffix if tool_mode == "full"
-                              else TOOL_REMINDER if tool_mode == "reminder"
-                              else "")
+                    middle = prompt_suffix if tool_mode == "full" else ""
                     if tool_mode == "full":
                         tool_sig_store = tool_signature
                     if handoff:
@@ -693,7 +691,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                              hashlib.sha256(session_key.encode()).hexdigest()[:8],
                              reason, delta_mode, len(delta),
                              f"{system_chars}字" if system_chars else "无",
-                             {"full": "完整", "reminder": "提醒"}.get(
+                             {"full": "完整"}.get(
                                  tool_mode, "无"),
                              len(send_prompt),
                              thread_path or "无（新开）", attempt)
@@ -734,7 +732,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             log.warning("【会话文本】复用thread失败已新开 "
                                         "目标=%s 实际=%s", thread_path, captured_path)
                             new_thread = True
-                            if tool_mode == "reminder":
+                            if tool_mode != "full" and tool_signature:
                                 # 新 thread 里没有完整工具协议，清签名，
                                 # 下一轮重发完整版
                                 tool_sig_store = ""

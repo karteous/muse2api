@@ -892,7 +892,7 @@ def tools_signature(tools, tool_choice=None) -> str | None:
 
     无工具或 tool_choice=none 时返回 None。签名存 session state，
     同一 thread 内签名不变时工具协议完整版只发首轮，其余轮次
-    只发一行提醒，避免整段协议每轮淹没用户消息。
+    不再重复：协议已在对话上下文里，每轮拼提醒只会污染用户消息。
     """
     defs = tool_definitions(tools)
     if not defs:
@@ -914,17 +914,17 @@ def tools_signature(tools, tool_choice=None) -> str | None:
 
 def tool_prompt_mode(state: dict | None, signature: str | None,
                      force_full: bool = False) -> str:
-    """本轮工具协议发完整版还是提醒：返回 full/reminder/none。
+    """本轮工具协议发完整版还是不发：返回 full/none。
 
     首轮/迁移/轮换（force_full）、签名变化、或 state 里还没存过
-    签名时发完整版；同 thread 签名一致时只发一行提醒；无 tools
-    不发。
+    签名时发完整版；同 thread 签名一致时不发（协议已在上下文里，
+    每轮拼一行提醒会污染提交给 Muse 的用户消息）；无 tools 不发。
     """
     if not signature:
         return "none"
     if force_full or (state or {}).get("tools_signature") != signature:
         return "full"
-    return "reminder"
+    return "none"
 
 
 _TOOLS_PROMPT_BUDGET = 3000

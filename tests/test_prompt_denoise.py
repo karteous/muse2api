@@ -137,7 +137,7 @@ class ToolsSignatureTest(unittest.TestCase):
                                           force_full=True), "full")
         # 同 thread 签名一致 -> 提醒
         self.assertEqual(tool_prompt_mode({"tools_signature": sig}, sig),
-                         "reminder")
+                         "none")
         # 签名变化 / 未存过签名 -> 完整版
         self.assertEqual(tool_prompt_mode({"tools_signature": "old"}, sig),
                          "full")
