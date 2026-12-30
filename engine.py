@@ -33,7 +33,9 @@ import time
 import uuid
 import unicodedata
 
-from affinity import stream_delta
+from affinity import (attachment_sources, baseline_is_stable,
+                      baseline_signature, media_candidate_ready,
+                      prompts_differ, stream_delta, valid_thread_path)
 from cdp import CDP, http_json
 from proxy import HTTPProxyRelay, request_proxy_context
 
@@ -432,6 +434,10 @@ class MuseEngine:
         self._download_dirs: set[str] = set()
         self.proxy_resolver = None
         self._last_http_renew: dict[str, float] = {}
+        # thread_path -> {"hash": 上一轮成品 sha256, "prompt": 上一轮提示词}
+        # 同对话复用时拦截旧成品被误判为新结果（会话模式另有 transcript 哈希）。
+        self._last_media_by_thread: dict[str, dict] = {}
+        self._last_media_lock = threading.Lock()
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -1523,6 +1529,11 @@ class MuseEngine:
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
+        # 最后一个用户气泡：新结果必然在它之后，之前的附件都是旧成品。
+        "var userBs=[].slice.call(document.querySelectorAll("
+        "'div[class*=\"hatch-chat-groupable-bubble\"]'))"
+        ".filter(function(b){return /chat-user-bubble/.test(b.className||'');});"
+        "var lastUser=userBs.length?userBs[userBs.length-1]:null;"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
@@ -1549,7 +1560,8 @@ class MuseEngine:
         "    h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
         "    videoWrapper: !!wrap,"
         "    videoReady: wrap ? (wrap.getAttribute('data-hatch-video-ready') || '') : '',"
-        "    label: (wrap || el).getAttribute('aria-label') || ''"
+        "    label: (wrap || el).getAttribute('aria-label') || '',"
+        "    afterLastUser: lastUser ? !!(lastUser.compareDocumentPosition(el) & 4) : null"
         "  });"
         "}"
         "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });"
@@ -1740,9 +1752,96 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
 
+    def _scroll_chat_fraction(self, fraction: float):
+        """把聊天滚动容器滚到指定比例处，触发虚拟列表渲染旧附件。"""
+        try:
+            self.page.js(
+                "(function(f){"
+                "var els=[...document.querySelectorAll('*')].filter(function(e){"
+                "var s=getComputedStyle(e);"
+                "return (s.overflowY==='auto'||s.overflowY==='scroll')"
+                "&&e.scrollHeight>e.clientHeight+100;});"
+                "els.sort(function(a,b){return b.scrollHeight-a.scrollHeight;});"
+                "if(els[0])els[0].scrollTop=(els[0].scrollHeight-els[0].clientHeight)*f;"
+                "var s=document.scrollingElement||document.body;"
+                "s.scrollTop=(s.scrollHeight-s.clientHeight)*f;return 1;})(%s)"
+                % json.dumps(float(fraction)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _media_card_count(atts, expect: str) -> int:
+        count = 0
+        for a in atts or []:
+            tid = (a.get("tid") or "").lower()
+            has_video = bool(a.get("hasVideo"))
+            src = a.get("src") or ""
+            v_src = a.get("vSrc") or ""
+            is_doc_file = ("presentation-file" in tid) or tid.endswith("-file")
+            if expect == "video":
+                is_card = (has_video or bool(v_src)
+                           or src.endswith((".mp4", ".webm", ".mov"))
+                           or bool(a.get("videoWrapper")) or ("video" in tid))
+            else:
+                is_card = (not is_doc_file) and (
+                    ("image" in tid)
+                    or (not has_video and not src.endswith((".mp4", ".webm", ".mov"))))
+            if is_card:
+                count += 1
+        return count
+
+    def _stable_baseline(self, deadline: float, expect: str = "image"):
+        """发送前把旧附件基线采样到稳定，返回 (atts并集, baseline_sources, 同时刻最大媒体卡片数)。
+
+        同对话复用时旧成品可能因懒加载/虚拟列表还没进 DOM，blob 地址
+        也可能在重渲染后变化；只采样一次会把旧图漏在 baseline 外。
+        这里先上下滚动触发旧附件渲染，再连续采样到签名稳定（上限
+        约 5 秒）；新对话无旧附件时两次采样一致即走，不拖慢。
+        所有采样见过的 src 取并集，宁可多拦不可漏拦。
+        """
+        budget_end = min(deadline, time.monotonic() + 5.0)
+        first = self.attachments()
+        union_atts: dict[str, dict] = {}
+        sources: set = set()
+        max_cnt = 0
+
+        def absorb(atts):
+            nonlocal max_cnt
+            # 媒体卡片数取同时刻最大值（并集会把虚拟列表里不同时刻的
+            # 旧卡片叠加，基线虚高后「卡片增多」证据永远触发不了）
+            max_cnt = max(max_cnt, self._media_card_count(atts, expect))
+            sources.update(attachment_sources(atts))
+            for a in atts:
+                key = a.get("src") or a.get("vSrc") or a.get("iSrc") or ""
+                if key:
+                    union_atts[key] = a
+
+        absorb(first)
+        has_history = bool(first) or self._agent_count() > 0
+        if has_history:
+            for fraction in (0.0, 0.33, 0.66, 1.0):
+                if time.monotonic() >= budget_end:
+                    break
+                self._scroll_chat_fraction(fraction)
+                time.sleep(0.3)
+                absorb(self.attachments())
+            self._scroll_bottom()
+        samples = []
+        required = 3 if has_history else 2
+        while time.monotonic() < budget_end:
+            atts = self.attachments()
+            absorb(atts)
+            samples.append(baseline_signature(atts))
+            if baseline_is_stable(samples, required):
+                break
+            time.sleep(0.35)
+        self._scroll_bottom()
+        return list(union_atts.values()), sources, max_cnt
+
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
-                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
+                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
+                         base_agent_txt: str = "") -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1782,7 +1881,7 @@ class MuseEngine:
                 if expect == "video":
                     # A new placeholder protects slow renders from text-only failure.
                     # It must never count as a playable result.
-                    if ("video" in tid or a.get("videoWrapper")) and (
+                    if ("video" in tid or a.get("videoWrapper")) and a.get("afterLastUser") is not False and (
                             (src and src not in baseline_sources) or
                             (not src and len(atts) > base_att_cnt)):
                         pending_card = True
@@ -1807,44 +1906,6 @@ class MuseEngine:
                     matching_atts.append(a)
                 if is_media_card:
                     media_att_cnt += 1
-
-            unseen_atts = [
-                a for a in matching_atts
-                if ((a.get("vSrc") if expect == "video" else None) or a.get("src") or "") not in baseline_sources
-            ]
-            att = (unseen_atts[-1] if unseen_atts else matching_atts[-1]) if matching_atts else None
-            if att:
-                src = att.get("src") or ""
-                v_src = att.get("vSrc") or ""
-                w = att.get("w", 0) or 0
-                h = att.get("h", 0) or 0
-                # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
-                if expect == "video":
-                    check_src = v_src if v_src else (
-                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
-                    )
-                else:
-                    check_src = src
-                if check_src and check_src not in baseline_sources:
-                    if w > 0 and h > 0:
-                        return att
-                    if check_src == stable_src:
-                        stable_n += 1
-                    else:
-                        stable_src, stable_n = check_src, 0
-                    if stable_n >= 1:
-                        return att
-                elif (expect == "video" and not check_src and att.get("videoWrapper")
-                      and src and src not in baseline_sources
-                      and time.time() >= viewer_retry_at):
-                    # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
-                    resolved = self._open_video_viewer(src)
-                    viewer_retry_at = time.time() + 20.0
-                    if resolved and resolved.get("src") and resolved["src"] not in baseline_sources:
-                        found = dict(att)
-                        found.update({"vSrc": resolved["src"], "w": resolved["w"],
-                                      "h": resolved["h"], "viewer": True})
-                        return found
             elapsed = time.time() - t_start
             cur_cnt = base_agent_cnt
             cur_txt = ""
@@ -1874,9 +1935,66 @@ class MuseEngine:
             has_stop = bool(st.get("stop"))
             path = st.get("path") or ""
             seen_stop = seen_stop or has_stop
+            # 新气泡文本变化：计数被虚拟列表吞掉时的兜底证据。
+            # cur_cnt 未增时 cur_txt 是最后一个旧气泡，与基线相同则不算。
+            text_changed = bool(cur_txt) and cur_txt.strip() != (base_agent_txt or "").strip()
             state = (cur_cnt, cur_txt, len(atts), has_stop, path)
             if previous_state is None or state != previous_state:
                 last_activity = time.time()
+                previous_state = state
+
+            # 位置在最后一个用户气泡之前的附件是旧成品（blob 地址变了也算旧），
+            # 不进候选；位置未知（None）时靠门槛证据判定。
+            unseen_atts = [
+                a for a in matching_atts
+                if a.get("afterLastUser") is not False
+                and ((a.get("vSrc") if expect == "video" else None) or a.get("src") or "") not in baseline_sources
+            ]
+            att = (unseen_atts[-1] if unseen_atts else matching_atts[-1]) if matching_atts else None
+            if att:
+                src = att.get("src") or ""
+                v_src = att.get("vSrc") or ""
+                w = att.get("w", 0) or 0
+                h = att.get("h", 0) or 0
+                # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
+                if expect == "video":
+                    check_src = v_src if v_src else (
+                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
+                    )
+                else:
+                    check_src = src
+                gate_ok = media_candidate_ready(
+                    src_new=bool(check_src) and check_src not in baseline_sources,
+                    agent_cnt=cur_cnt, base_agent_cnt=base_agent_cnt,
+                    media_cnt=media_att_cnt, base_media_cnt=base_att_cnt,
+                    seen_stop=seen_stop, text_changed=text_changed,
+                    after_last_user=att.get("afterLastUser"))
+                if gate_ok:
+                    if w > 0 and h > 0:
+                        return att
+                    if check_src == stable_src:
+                        stable_n += 1
+                    else:
+                        stable_src, stable_n = check_src, 0
+                    if stable_n >= 1:
+                        return att
+                elif (expect == "video" and not check_src and att.get("videoWrapper")
+                      and src and src not in baseline_sources
+                      and media_candidate_ready(
+                          src_new=True, agent_cnt=cur_cnt,
+                          base_agent_cnt=base_agent_cnt,
+                          media_cnt=media_att_cnt, base_media_cnt=base_att_cnt,
+                          seen_stop=seen_stop, text_changed=text_changed,
+                          after_last_user=att.get("afterLastUser"))
+                      and time.time() >= viewer_retry_at):
+                    # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
+                    resolved = self._open_video_viewer(src)
+                    viewer_retry_at = time.time() + 20.0
+                    if resolved and resolved.get("src") and resolved["src"] not in baseline_sources:
+                        found = dict(att)
+                        found.update({"vSrc": resolved["src"], "w": resolved["w"],
+                                      "h": resolved["h"], "viewer": True})
+                        return found
                 previous_state = state
 
             if on_progress:
@@ -3051,7 +3169,8 @@ class MuseEngine:
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
                  stop_event=None, thread_path: str | None = None,
-                 force_new_thread: bool = False, on_thread=None) -> dict:
+                 force_new_thread: bool = False, on_thread=None,
+                 exclude_hashes=None) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=False, thread_path=thread_path,
@@ -3061,46 +3180,55 @@ class MuseEngine:
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
+        # 上一轮成品哈希排除：app 会话模式从 transcript 传 exclude_hashes；
+        # 非会话模式用 engine 内存里按 thread 记住的上一轮成品。
+        # prompt 与上一轮相同（要求原样返回）时不拦，见 prompts_differ。
+        exclude = set(exclude_hashes or ())
+        reuse_path = valid_thread_path(thread_path) if not force_new_thread else None
+        if reuse_path and not exclude:
+            with self._last_media_lock:
+                last = dict(self._last_media_by_thread.get(reuse_path) or {})
+            if last.get("hash") and prompts_differ(last.get("prompt"), prompt):
+                exclude.add(last["hash"])
+        result = None
         try:
-            return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+            result = self._generate_attached(
+                prompt, expect, deadline, on_progress, stop_event,
+                (upload or {}).get("hashes") or set(), exclude_hashes=exclude)
+            return result
         finally:
+            captured_path = self.current_thread_path()
+            if result and result.get("_sha256"):
+                store_path = captured_path or reuse_path
+                if store_path:
+                    with self._last_media_lock:
+                        self._last_media_by_thread[store_path] = {
+                            "hash": result["_sha256"], "prompt": prompt}
             if on_thread:
                 try:
-                    on_thread(self.current_thread_path())
+                    on_thread(captured_path)
                 except Exception:
                     pass
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
-        atts_before = self.attachments()
-        baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
+                           on_progress, stop_event, upload_hashes: set,
+                           exclude_hashes=None) -> dict:
+        exclude_hashes = set(exclude_hashes or ())
+        # 基线稳定化：滚动加载旧附件 + 连续采样到稳定，src 取并集，
+        # 防止旧成品懒加载/blob 地址变化漏在 baseline 外被误判为新图。
+        atts_before, baseline_sources, base_media_att_cnt = self._stable_baseline(
+            deadline, expect)
         base = atts_before[-1] if atts_before else {}
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
+        base_agent_txt = self._agent_text()
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
-        base_media_att_cnt = 0
-        for a in atts_before:
-            tid = (a.get("tid") or "").lower()
-            has_video = bool(a.get("hasVideo"))
-            src = a.get("src") or ""
-            v_src = a.get("vSrc") or ""
-            is_doc_file = ("presentation-file" in tid) or tid.endswith("-file")
-            if expect == "video":
-                is_card = (has_video or bool(v_src) or src.endswith((".mp4", ".webm", ".mov"))
-                           or bool(a.get("videoWrapper")) or ("video" in tid))
-            else:
-                is_card = (not is_doc_file) and (
-                    ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
-                )
-            if is_card:
-                base_media_att_cnt += 1
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -3108,7 +3236,8 @@ class MuseEngine:
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=base_media_att_cnt,
-                stop_event=stop_event, baseline_sources=baseline_sources
+                stop_event=stop_event, baseline_sources=baseline_sources,
+                base_agent_txt=base_agent_txt
             )
             if not att:
                 self._debug_dump("no-attachment")
@@ -3119,11 +3248,18 @@ class MuseEngine:
                 selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
                 out_w, out_h = att.get("w"), att.get("h")
                 full = self._full_image_src(att) if expect == "image" else None
+                excluded_hit = False
                 if full:
                     try:
                         data, mime, url = self.extract_bytes(full["src"], expect=expect)
-                        if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                            log.warning("查看器原图命中参考素材哈希，丢弃查看器结果并回退读取成品卡片缩略图")
+                        digest = hashlib.sha256(data).hexdigest() if data else ""
+                        if digest and digest in upload_hashes:
+                            log.warning("查看器原图命中参考素材哈希，忽略并继续等待真结果")
+                            excluded_hit = True
+                            data = mime = url = None
+                        elif digest and digest in exclude_hashes:
+                            log.warning("查看器原图命中上一轮成品哈希（旧图误判），忽略并继续等待真结果")
+                            excluded_hit = True
                             data = mime = url = None
                         else:
                             out_w, out_h = full["w"], full["h"]
@@ -3132,14 +3268,28 @@ class MuseEngine:
                         data = mime = url = None
                         log.warning("原图读取失败，改用缩略图")
                     self._close_viewer()
+                if excluded_hit:
+                    # 不能回退读同一张旧图的缩略图（字节不同、哈希拦不住）
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    if full and full.get("src"):
+                        baseline_sources.add(full["src"])
+                    time.sleep(0.1)
+                    continue
                 try:
                     if not data:
                         data, mime, url = self.extract_bytes(selected_src, expect=expect)
                 except Exception:  # noqa: BLE001
                     self._debug_dump("extract-fail")
 
-                if data and hashlib.sha256(data).hexdigest() in upload_hashes:
+                data_digest = hashlib.sha256(data).hexdigest() if data else ""
+                if data_digest and data_digest in upload_hashes:
                     log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.1)
+                    continue
+                if data_digest and data_digest in exclude_hashes:
+                    log.warning("命中的附件是上一轮成品（旧%s误判），忽略并继续等待真结果: %s",
+                                "视频" if expect == "video" else "图", selected_src[:80])
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                     time.sleep(0.1)
                     continue
@@ -3154,7 +3304,7 @@ class MuseEngine:
                     if expect == "video" and kind != "video":
                         raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                     return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
-                            "kind": kind,
+                            "kind": kind, "_sha256": data_digest,
                             "via": "blob", "attachment": att.get("tid"),
                             "w": out_w, "h": out_h}
 
@@ -3163,9 +3313,10 @@ class MuseEngine:
                     raise MuseGenerationError("已生成但未能取回文件")
                 with open(path, "rb") as f:
                     digest = hashlib.sha256(f.read()).hexdigest()
-                if digest in upload_hashes:
+                if digest in upload_hashes or digest in exclude_hashes:
                     os.remove(path)
-                    log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
+                    log.warning("下载到的文件是%s，忽略并继续等待真结果",
+                                "本次上传的参考素材" if digest in upload_hashes else "上一轮成品（旧结果误判）")
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                     time.sleep(0.1)
                     continue
@@ -3177,7 +3328,7 @@ class MuseEngine:
                 if expect == "video" and kind != "video":
                     raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                 return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
-                        "kind": kind,
+                        "kind": kind, "_sha256": digest,
                         "via": "download", "attachment": att.get("tid"),
                         "w": att.get("w"), "h": att.get("h")}
             finally:
@@ -3185,7 +3336,7 @@ class MuseEngine:
                 # 免得残留对话框里的旧视频被下一个任务当成结果。
                 if att.get("viewer"):
                     self._close_viewer()
-        raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
+        raise MuseGenerationError("页面只返回了参考素材或上一轮旧成品，未出现新的生成结果")
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:

@@ -69,8 +69,8 @@ from store import (
 )
 from affinity import (SessionStore, build_handoff, build_tools_prompt,
                       describe_params as _describe_params, incremental_messages,
-                      parse_tool_calls, resolve_session_key, tool_marker_present,
-                      tool_names)
+                      latest_media_result, parse_tool_calls, prompts_differ,
+                      resolve_session_key, tool_marker_present, tool_names)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -1462,6 +1462,26 @@ def _generation_callback(callback, *args):
             log.warning("Task metadata callback failed: %s", type(exc).__name__)
 
 
+def _session_exclude_hashes(session_state, kind: str, current_prompt: str) -> set:
+    """会话模式下上一轮同类成品的 sha256（防同对话复用时旧图误判）。
+
+    本次 prompt 与上一轮相同（要求原样返回）时不排除；文件已被清理
+    或读不到时返回空集，靠 engine 的基线/门槛两层兜底。
+    """
+    found = latest_media_result(session_state, kind)
+    if not found:
+        return set()
+    prev_prompt, filename = found
+    if not prompts_differ(prev_prompt, current_prompt):
+        return set()
+    path = os.path.join(CFG.media_dir, os.path.basename(str(filename)))
+    try:
+        with open(path, "rb") as f:
+            return {hashlib.sha256(f.read()).hexdigest()}
+    except OSError:
+        return set()
+
+
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
@@ -1761,6 +1781,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                         new_thread = True
                     engine_kwargs["on_thread"] = (
                         lambda path: captured.__setitem__("path", path))
+                    exclude = _session_exclude_hashes(
+                        session_state, kind, session_prompt or prompt)
+                    if exclude:
+                        engine_kwargs["exclude_hashes"] = exclude
                 res = engine.generate(cur_acc["cookies"], send_prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,

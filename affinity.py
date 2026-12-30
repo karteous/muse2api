@@ -640,3 +640,92 @@ def parse_tool_calls(text: str, allowed_names=None) -> tuple[list[dict] | None, 
         rest_text = re.sub(r"^(?:```)?(?:json|JSON)?\s*", "", "".join(rest)).strip("`").strip()
         return found_calls, rest_text
     return None, text
+
+
+# ------------------------- 媒体结果判定（防旧图误判） -------------------------
+# 同对话复用时旧成品还在 DOM 里：blob: 地址重渲染后会变、虚拟列表懒加载
+# 会让旧附件发送后才冒出来，只看「src 不在 baseline」会把旧图当新结果
+# 几秒内返回。下面三组纯函数供 engine 组合使用：基线稳定化采样、
+# 候选门槛（新一轮证据 + DOM 位置）、上一轮成品定位（哈希拦截）。
+
+def attachment_sources(atts) -> frozenset:
+    """附件列表里全部 src/vSrc/iSrc 集合。"""
+    out = set()
+    for a in atts or []:
+        if not isinstance(a, dict):
+            continue
+        for key in ("src", "vSrc", "iSrc"):
+            value = a.get(key)
+            if value:
+                out.add(value)
+    return frozenset(out)
+
+
+def baseline_signature(atts):
+    """一次基线采样的签名：附件数 + src 集合。"""
+    return (len(atts or []), attachment_sources(atts))
+
+
+def baseline_is_stable(samples, required: int = 3) -> bool:
+    """最近 required 次采样签名完全一致才算稳定（旧附件已加载完）。"""
+    if required < 1 or len(samples) < required:
+        return False
+    tail = samples[-required:]
+    return all(sig == tail[0] for sig in tail)
+
+
+def media_candidate_ready(*, src_new: bool, agent_cnt: int, base_agent_cnt: int,
+                          media_cnt: int, base_media_cnt: int,
+                          seen_stop: bool = False, text_changed: bool = False,
+                          after_last_user=None) -> bool:
+    """候选附件能否当作本轮新结果。
+
+    src 必须不在 baseline；DOM 位置已知且不在最后一个用户气泡之后
+    的是旧成品，直接否决（新结果必然出现在本轮用户消息之后）。
+    位置在用户气泡之后且有新一轮证据（agent 气泡增多 / 见过 stop /
+    媒体卡片增多 / 新气泡文本变化）才放行；虚拟列表导致计数不增时，
+    「文本变化 + 位置在后」是兜底。位置未知（用户气泡被虚拟化出
+    DOM）时只认计数/stop 证据。
+    """
+    if not src_new:
+        return False
+    if after_last_user is False:
+        return False
+    evidence = (agent_cnt > base_agent_cnt or media_cnt > base_media_cnt
+                or seen_stop)
+    if after_last_user is True:
+        return evidence or text_changed
+    return evidence
+
+
+def latest_media_result(state: dict | None, kind: str):
+    """transcript 里最近一次同类媒体成品：返回 (prompt, filename) 或 None。"""
+    transcript = (state or {}).get("transcript") or []
+    for idx in range(len(transcript) - 1, -1, -1):
+        entry = transcript[idx]
+        if entry.get("role") != "assistant" or entry.get("kind") != kind:
+            continue
+        filename = None
+        for asset in entry.get("assets") or []:
+            if isinstance(asset, dict) and asset.get("filename"):
+                filename = asset["filename"]
+                break
+        if not filename:
+            continue
+        prompt = ""
+        for prev in range(idx - 1, -1, -1):
+            old = transcript[prev]
+            if old.get("role") == "user" and old.get("kind") == kind:
+                prompt = str(old.get("content") or "")
+                break
+        return prompt, filename
+    return None
+
+
+def prompts_differ(previous: str | None, current: str | None) -> bool:
+    """本次 prompt 与上一轮不同才启用上一轮成品哈希拦截；
+    相同（用户要求原样返回）或上一轮未知时不拦，避免误伤。"""
+    prev = _norm_text(previous)
+    if not prev:
+        return False
+    return prev != _norm_text(current)
